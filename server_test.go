@@ -6,35 +6,38 @@ import (
 	"testing"
 )
 
-func TestGETHealth(t *testing.T) {
+func TestHealthServer(t *testing.T) {
 
-	runner(t, "return 200", http.MethodGet, "/health", "Ok", 200)
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		wantBody   string
+		wantStatus int
+	}{
+		{name: "return 200", method: http.MethodGet, path: "/health", wantBody: "Ok", wantStatus: http.StatusOK},
+		{name: "return 404", method: http.MethodGet, path: "/unknown", wantBody: "", wantStatus: http.StatusNotFound},
+		{name: "return 405", method: http.MethodPost, path: "/health", wantBody: "", wantStatus: http.StatusMethodNotAllowed},
+	}
 
-	runner(t, "return 404", http.MethodGet, "/unknown", "", 404)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest(tc.method, tc.path, nil)
 
-	runner(t, "return 405", http.MethodPost, "/health", "", 405)
-}
+			if err != nil {
+				t.Fatalf("%v", err)
+			}
 
-func runner(t *testing.T, description, method, path, wantBody string, wantStatus int) {
-	t.Helper()
+			response := httptest.NewRecorder()
 
-	t.Run(description, func(t *testing.T) {
-		request, err := http.NewRequest(method, path, nil)
+			HealthServer(response, request)
 
-		if err != nil {
-			t.Fatalf("%v", err)
-		}
+			gotStatus := response.Result().StatusCode
+			gotBody := response.Body.String()
 
-		response := httptest.NewRecorder()
-
-		HealthServer(response, request)
-
-		gotStatus := response.Result().StatusCode
-		gotBody := response.Body.String()
-
-		if gotStatus != wantStatus || gotBody != wantBody {
-			t.Errorf("got %d %s, want %d %s", gotStatus, gotBody, wantStatus, wantBody)
-		}
-
-	})
+			if gotStatus != tc.wantStatus || gotBody != tc.wantBody {
+				t.Errorf("got %d %s, want %d %s", gotStatus, gotBody, tc.wantStatus, tc.wantBody)
+			}
+		})
+	}
 }
