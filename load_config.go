@@ -2,18 +2,26 @@ package main
 
 import (
 	"errors"
+	"log/slog"
 	"net"
 	"os"
 	"strconv"
 )
 
 const (
-	envHTTPAddr string = "HTTP_ADDR"
-	currentAddr string = ":5000"
-	wrongAddr   string = "invalid " + envHTTPAddr + ", expected address in host:port format"
+	envHTTPAddr     string     = "HTTP_ADDR"
+	currentAddr     string     = ":5000"
+	wrongAddr       string     = "invalid " + envHTTPAddr + ", expected address in host:port format"
+	envLogLevel     string     = "LOG_LEVEL"
+	defaultLogLevel slog.Level = slog.LevelInfo
 )
 
-func LoadConfig() (addr string, err error) {
+type Config struct {
+	Addr string
+	LogLevel slog.Level
+}
+
+func LoadConfig() (config Config, err error) {
 	addr, ok := os.LookupEnv(envHTTPAddr)
 
 	if !ok {

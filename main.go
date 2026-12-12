@@ -5,7 +5,19 @@ import (
 	"net/http"
 )
 
-func main() {
+var listenAndServe = http.ListenAndServe
+
+func run() error {
+	addr, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+
 	handler := http.HandlerFunc(HealthServer)
-	log.Fatal(http.ListenAndServe(":5000", handler))
+
+	return listenAndServe(addr, handler)
+}
+
+func main() {
+	log.Fatal(run())
 }
