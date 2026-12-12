@@ -13,11 +13,11 @@ func TestLoadConfig(t *testing.T) {
 		wantAddr string
 		wantErr  string
 	}{
-		{name: "Корректный адрес", envValue: "127.0.0.1:8080", wantAddr: "127.0.0.1:8080"},
-		{name: "Переменная отсутствует", unsetEnv: true, wantAddr: ":5000"},
-		{name: "Пустой адрес", envValue: "", wantErr: wrongAddr},
-		{name: "Адрес без порта", envValue: "127.0.0.1", wantAddr: "127.0.0.1", wantErr: wrongAddr},
-		{name: "Порт не является числом", envValue: ":abc", wantAddr: ":abc", wantErr: wrongAddr},
+		{name: "Valid address", envValue: "127.0.0.1:8080", wantAddr: "127.0.0.1:8080"},
+		{name: "Environment variable is absent", unsetEnv: true, wantAddr: ":5000"},
+		{name: "Empty address", envValue: "", wantErr: wrongAddr},
+		{name: "Address without port", envValue: "127.0.0.1", wantAddr: "127.0.0.1", wantErr: wrongAddr},
+		{name: "Port is not a number", envValue: ":abc", wantAddr: ":abc", wantErr: wrongAddr},
 	}
 
 	for _, tc := range tests {
@@ -26,7 +26,7 @@ func TestLoadConfig(t *testing.T) {
 
 			if tc.unsetEnv {
 				if err := os.Unsetenv(envHTTPAddr); err != nil {
-					t.Fatalf("failed to unset environment: %v", err)
+					t.Fatalf("failed to unset environment variable: %v", err)
 				}
 			}
 
@@ -41,12 +41,12 @@ func TestLoadConfig(t *testing.T) {
 					t.Fatalf("expected error, got nil")
 				}
 				if gotErr.Error() != tc.wantErr {
-					t.Fatalf("got %s want %s", gotErr, tc.wantErr)
+					t.Fatalf("got %s, want %s", gotErr, tc.wantErr)
 				}
 			}
 
 			if gotAddr != tc.wantAddr {
-				t.Fatalf("got %s want %s", gotAddr, tc.wantAddr)
+				t.Fatalf("got %s, want %s", gotAddr, tc.wantAddr)
 			}
 		})
 	}
