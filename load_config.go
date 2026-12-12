@@ -8,9 +8,9 @@ import (
 )
 
 const (
-	envHTTPAddr    string = "HTTP_ADDR"
+	envHTTPAddr string = "HTTP_ADDR"
 	currentAddr string = ":5000"
-	wrongAddr   string = "Неверный " + envHTTPAddr + ", ожидается адрес в формате host:port"
+	wrongAddr   string = "invalid " + envHTTPAddr + ", expected address in host:port format"
 )
 
 func LoadConfig() (addr string, err error) {
