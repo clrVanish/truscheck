@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -9,59 +10,100 @@ import (
 )
 
 const (
-	envHTTPAddr        string     = "HTTP_ADDR"
-	defaultHTTPAddr    string     = ":5000"
-	errInvalidHTTPAddr string     = "invalid " + envHTTPAddr + ", expected address in host:port format"
-	envLogLevel        string     = "LOG_LEVEL"
-	defaultLogLevel    slog.Level = slog.LevelInfo
-	errInvalidLogLevel string     = "Incorrect logging level"
+	envHTTPAddr     = "HTTP_ADDR"
+	defaultHTTPAddr = ":5000"
+
+	envLogLevel     = "LOG_LEVEL"
+	defaultLogLevel = slog.LevelInfo
+
+	logLevelDebug = "DEBUG"
+	logLevelInfo  = "INFO"
+	logLevelWarn  = "WARN"
+	logLevelError = "ERROR"
 )
 
-type Config struct {
+var (
+	errInvalidHTTPAddr = errors.New("invalid HTTP_ADDR, expected address in host:port format")
+	errInvalidLogLevel = errors.New("incorrect logging level")
+)
+
+type config struct {
 	Addr     string
-	LogLevel slog.Level
+	LogLevel *slog.Level
 }
 
-func LoadConfig() (Config, error) {
+// loadConfig reads and validates application configuration from environment variables.
+func loadConfig() (config, error) {
 	addr, addrIsSet := os.LookupEnv(envHTTPAddr)
-	logLevel, logLevelIsSet := os.LookupEnv(envLogLevel)
-
 	if !addrIsSet {
 		addr = defaultHTTPAddr
 	}
 
-	_, port, err := net.SplitHostPort(addr)
+	validatedAddr, err := parseHTTPAddr(addr)
 	if err != nil {
-		return Config{}, errors.New(errInvalidHTTPAddr)
+		return config{}, err
 	}
 
-	n, err := strconv.Atoi(port)
-	if err != nil {
-		return Config{}, errors.New(errInvalidHTTPAddr)
-	}
-	if n < 1 || n > 65535 {
-		return Config{}, errors.New(errInvalidHTTPAddr)
-	}
+	logLevelValue, logLevelIsSet := os.LookupEnv(envLogLevel)
 
-	config := Config{}
-	config.Addr = addr
+	var logLevel slog.Level
 
 	if !logLevelIsSet {
-		config.LogLevel = defaultLogLevel
+		logLevel = defaultLogLevel
 	} else {
-		switch logLevel {
-		case "DEBUG":
-			config.LogLevel = slog.LevelDebug
-		case "INFO":
-			config.LogLevel = slog.LevelInfo
-		case "WARN":
-			config.LogLevel = slog.LevelWarn
-		case "ERROR":
-			config.LogLevel = slog.LevelError
-		default:
-			return Config{}, errors.New(errInvalidLogLevel)
+		logLevel, err = parseLogLevel(logLevelValue)
+		if err != nil {
+			return config{}, err
 		}
 	}
 
-	return config, nil
+	return config{
+		Addr:     validatedAddr,
+		LogLevel: &logLevel,
+	}, nil
+}
+
+// parseHTTPAddr validates an HTTP server address and its port.
+func parseHTTPAddr(addr string) (string, error) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("%w: %q: %w", errInvalidHTTPAddr, addr, err)
+	}
+
+	if port == "" {
+		return "", fmt.Errorf("%w: %q", errInvalidHTTPAddr, addr)
+	}
+
+	for _, char := range port {
+		if char < '0' || char > '9' {
+			return "", fmt.Errorf("%w: %q", errInvalidHTTPAddr, addr)
+		}
+	}
+
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return "", fmt.Errorf("%w: %q: %w", errInvalidHTTPAddr, addr, err)
+	}
+
+	if portNumber == 0 {
+		return "", fmt.Errorf("%w: port must be between 1 and 65535", errInvalidHTTPAddr)
+	}
+
+	return addr, nil
+}
+
+// parseLogLevel converts a supported logging level into slog.Level.
+func parseLogLevel(value string) (slog.Level, error) {
+	switch value {
+	case logLevelDebug:
+		return slog.LevelDebug, nil
+	case logLevelInfo:
+		return slog.LevelInfo, nil
+	case logLevelWarn:
+		return slog.LevelWarn, nil
+	case logLevelError:
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("%w: %q", errInvalidLogLevel, value)
+	}
 }
