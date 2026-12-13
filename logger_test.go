@@ -19,19 +19,44 @@ func TestNewLogger(t *testing.T) {
 
 	got := output.String()
 
-	if strings.Contains(got, "debug message") {
-		t.Error("DEBUG message should not be logged")
+	tests := []struct {
+		name    string
+		message string
+		want    bool
+	}{
+		{
+			name:    "debug message is not logged",
+			message: "debug message",
+			want:    false,
+		},
+		{
+			name:    "info message is not logged",
+			message: "info message",
+			want:    false,
+		},
+		{
+			name:    "warn message is logged",
+			message: "warn message",
+			want:    true,
+		},
+		{
+			name:    "error message is logged",
+			message: "error message",
+			want:    true,
+		},
 	}
 
-	if strings.Contains(got, "info message") {
-		t.Error("INFO message should not be logged")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotMessage := strings.Contains(got, tc.message)
+
+			if gotMessage != tc.want {
+				t.Errorf("message presence = %v, want %v", gotMessage, tc.want)
+			}
+		})
 	}
 
-	if !strings.Contains(got, "warn message") {
-		t.Error("WARN message should be logged")
-	}
-
-	if !strings.Contains(got, "error message") {
-		t.Error("ERROR message should be logged")
+	if !strings.Contains(got, `"level":"WARN"`) {
+		t.Errorf("logger output does not contain WARN level: %s", got)
 	}
 }
