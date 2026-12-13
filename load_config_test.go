@@ -6,7 +6,7 @@ import (
 )
 
 func TestLoadConfigUsesDefaultLogLevel(t *testing.T) {
-	t.Setenv(envHTTPAddr, currentAddr)
+	t.Setenv(envHTTPAddr, defaultHTTPAddr)
 
 	if err := os.Unsetenv(envLogLevel); err != nil {
 		t.Fatal(err)
