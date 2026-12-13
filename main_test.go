@@ -57,6 +57,7 @@ func TestRunReturnsListenAndServeError(t *testing.T) {
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("run() error = %v, want %v", err, wantErr)
 	}
+
 }
 
 func TestRunReturnsServerError(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 var listenAndServe = http.ListenAndServe
 
 func run() error {
-	addr, err := LoadConfig()
+	config, err := LoadConfig()
 	if err != nil {
 		logger := NewLogger(slog.LevelError, os.Stdout)
 		logger.Error("failed to load configuration", "error", err)
@@ -21,13 +21,13 @@ func run() error {
 
 	handler := http.HandlerFunc(HealthServer)
 
-err = listenAndServe(config.Addr, handler)
-if err != nil {
-	logger.Error("HTTP server failed", "error", err)
-	return err
-}
+	err = listenAndServe(config.Addr, handler)
+	if err != nil {
+		logger.Error("HTTP server failed", "error", err)
+		return err
+	}
 
-return nil
+	return nil
 }
 
 func main() {
