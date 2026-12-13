@@ -1,29 +1,31 @@
 package main
 
 import (
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 )
 
-var listenAndServe = http.ListenAndServe
-
-func run() error {
-	config, err := LoadConfig()
+// run loads configuration, initializes logging and starts the HTTP server.
+func run(startServer func(string, http.Handler) error, output io.Writer) error {
+	config, err := loadConfig()
 	if err != nil {
-		logger := NewLogger(slog.LevelError, os.Stdout)
+		logger := NewLogger(slog.LevelError, output)
 		logger.Error("failed to load configuration", "error", err)
+
 		return err
 	}
 
-	logger := NewLogger(config.LogLevel, os.Stdout)
+	logger := NewLogger(*config.LogLevel, output)
+
+	handler := newHandler()
+
 	logger.Info("starting HTTP server", "addr", config.Addr)
 
-	handler := http.HandlerFunc(HealthServer)
-
-	err = listenAndServe(config.Addr, handler)
-	if err != nil {
+	if err := startServer(config.Addr, handler); err != nil {
 		logger.Error("HTTP server failed", "error", err)
+
 		return err
 	}
 
@@ -31,7 +33,7 @@ func run() error {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(http.ListenAndServe, os.Stdout); err != nil {
 		os.Exit(1)
 	}
 }
