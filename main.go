@@ -1,8 +1,9 @@
 package main
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 )
 
 var listenAndServe = http.ListenAndServe
@@ -10,14 +11,27 @@ var listenAndServe = http.ListenAndServe
 func run() error {
 	addr, err := LoadConfig()
 	if err != nil {
+		logger := NewLogger(slog.LevelError, os.Stdout)
+		logger.Error("failed to load configuration", "error", err)
 		return err
 	}
 
+	logger := NewLogger(config.LogLevel, os.Stdout)
+	logger.Info("starting HTTP server", "addr", config.Addr)
+
 	handler := http.HandlerFunc(HealthServer)
 
-	return listenAndServe(addr, handler)
+err = listenAndServe(config.Addr, handler)
+if err != nil {
+	logger.Error("HTTP server failed", "error", err)
+	return err
+}
+
+return nil
 }
 
 func main() {
-	log.Fatal(run())
+	if err := run(); err != nil {
+		os.Exit(1)
+	}
 }
