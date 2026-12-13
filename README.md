@@ -1,37 +1,80 @@
 # truscheck
 
-Минимальный Go HTTP-сервис с проверкой состояния.
+Minimal Go HTTP service with a health check endpoint.
 
-## Запуск
+## Requirements
+
+- Go 1.27.4 or later.
+
+## Running
 
 ```powershell
 go run .
 ```
 
-По умолчанию сервер слушает адрес `:5000`.
+By default, the server listens on `:5000`.
 
-## Переменные окружения
+## Environment variables
 
-| Переменная | Описание | Значение по умолчанию |
+| Variable | Description | Default value |
 |---|---|---|
-| `HTTP_ADDR` | Адрес HTTP-сервера в формате `host:port` | `:5000` |
-| `LOG_LEVEL` | Уровень логирования: `DEBUG`, `INFO`, `WARN`, `ERROR` | `INFO` |
+| `HTTP_ADDR` | HTTP server address in host:port format | `:5000` |
+| `LOG_LEVEL` | Logging level: DEBUG, INFO, WARN, ERROR | `INFO` |
 
-Пример настройки в PowerShell:
+If an environment variable is not set, its default value is used.
+
+An explicitly empty value is considered invalid.
+
+Example configuration in PowerShell:
 
 ```powershell
 $env:HTTP_ADDR = "127.0.0.1:8080"
 $env:LOG_LEVEL = "DEBUG"
+
 go run .
 ```
 
-## Проверка
+## Health check
+
+```http
+GET /health
+```
+
+Successful response:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: text/plain; charset=utf-8
+
+ok
+```
+
+Unknown routes return `404 Not Found`.
+
+Unsupported HTTP methods return `405 Method Not Allowed`.
+
+## Testing
+
+Run all tests:
 
 ```powershell
-curl.exe -i http://localhost:5000/health
 go test ./...
 ```
 
-`GET /health` возвращает `200 OK` и `Ok`.
+Run tests with race detection:
 
-Неизвестный путь возвращает `404 Not Found`, неподдерживаемый HTTP-метод — `405 Method Not Allowed`.
+```powershell
+go test -race ./...
+```
+
+Run static analysis:
+
+```powershell
+go vet ./...
+```
+
+Check formatting:
+
+```powershell
+gofmt -l .
+```
