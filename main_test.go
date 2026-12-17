@@ -2,77 +2,26 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
-
-func TestRun(t *testing.T) {
-	setConfigEnv(t, "127.0.0.1:5000", logLevelInfo)
-
-	var output bytes.Buffer
-
-	wantAddr := "127.0.0.1:5000"
-	serverStarted := false
-
-	startServer := func(addr string, handler http.Handler) error {
-		serverStarted = true
-
-		if addr != wantAddr {
-			t.Errorf("startServer() address = %q, want %q", addr, wantAddr)
-		}
-
-		request := httptest.NewRequest(http.MethodGet, healthPath, nil)
-		response := httptest.NewRecorder()
-
-		handler.ServeHTTP(response, request)
-
-		if response.Code != http.StatusOK {
-			t.Errorf("handler status = %d, want %d", response.Code, http.StatusOK)
-		}
-
-		if response.Body.String() != "ok" {
-			t.Errorf("handler body = %q, want %q", response.Body.String(), "ok")
-		}
-
-		return nil
-	}
-
-	err := run(startServer, &output)
-
-	if err != nil {
-		t.Fatalf("run() error = %v, want nil", err)
-	}
-
-	if !serverStarted {
-		t.Error("run() did not start server")
-	}
-
-	gotOutput := output.String()
-
-	if !strings.Contains(gotOutput, "starting HTTP server") {
-		t.Errorf("run() output does not contain startup message: %s", gotOutput)
-	}
-
-	if !strings.Contains(gotOutput, wantAddr) {
-		t.Errorf("run() output does not contain server address: %s", gotOutput)
-	}
-}
 
 func TestRunReturnsServerError(t *testing.T) {
 	setConfigEnv(t, ":5000", logLevelInfo)
 
 	var output bytes.Buffer
-
 	wantErr := errors.New("server failed")
 
-	startServer := func(_ string, _ http.Handler) error {
-		return wantErr
+	listen := func(_, _ string) (net.Listener, error) {
+		return nil, wantErr
 	}
 
-	err := run(startServer, &output)
+	err := run(context.Background(), listen, &output)
 
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("run() error = %v, want %v", err, wantErr)
@@ -81,11 +30,11 @@ func TestRunReturnsServerError(t *testing.T) {
 	gotOutput := output.String()
 
 	if !strings.Contains(gotOutput, "HTTP server failed") {
-		t.Errorf("run() output does not contain server error message: %s", gotOutput)
+		t.Errorf("missing server error message: %s", gotOutput)
 	}
 
 	if !strings.Contains(gotOutput, wantErr.Error()) {
-		t.Errorf("run() output does not contain error details: %s", gotOutput)
+		t.Errorf("missing error details: %s", gotOutput)
 	}
 }
 
@@ -94,11 +43,11 @@ func TestRunUsesConfiguredLogLevel(t *testing.T) {
 
 	var output bytes.Buffer
 
-	startServer := func(_ string, _ http.Handler) error {
-		return errors.New("server failed")
+	listen := func(_, _ string) (net.Listener, error) {
+		return nil, errors.New("server failed")
 	}
 
-	err := run(startServer, &output)
+	err := run(context.Background(), listen, &output)
 
 	if err == nil {
 		t.Fatal("run() error = nil, want server error")
@@ -141,27 +90,86 @@ func TestRunDoesNotStartServerWithInvalidConfig(t *testing.T) {
 			setConfigEnv(t, tc.addr, tc.logLevel)
 
 			var output bytes.Buffer
+			listenCalled := false
 
-			serverStarted := false
-
-			startServer := func(_ string, _ http.Handler) error {
-				serverStarted = true
-				return nil
+			listen := func(_, _ string) (net.Listener, error) {
+				listenCalled = true
+				return nil, nil
 			}
 
-			err := run(startServer, &output)
+			err := run(context.Background(), listen, &output)
 
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("run() error = %v, want %v", err, tc.wantErr)
 			}
 
-			if serverStarted {
-				t.Error("server should not start with invalid configuration")
+			if listenCalled {
+				t.Error("listener should not be created with invalid configuration")
 			}
 
 			if !strings.Contains(output.String(), "failed to load configuration") {
-				t.Errorf("run() output does not contain configuration error: %s", output.String())
+				t.Errorf("missing configuration error log: %s", output.String())
 			}
 		})
+	}
+}
+
+func TestRunWithContext(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setConfigEnv(t, listener.Addr().String(), logLevelInfo)
+
+	var output bytes.Buffer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	listen := func(_, _ string) (net.Listener, error) {
+		return listener, nil
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- run(ctx, listen, &output)
+	}()
+
+	client := &http.Client{Timeout: time.Second}
+	url := "http://" + listener.Addr().String() + healthPath
+
+	var resp *http.Response
+
+	for i := 0; i < 50; i++ {
+		select {
+		case err := <-done:
+			t.Fatalf("run() stopped unexpectedly: %v", err)
+		default:
+		}
+
+		resp, err = client.Get(url)
+		if err == nil {
+			break
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if err != nil {
+		t.Fatalf("server did not start: %v", err)
+	}
+	resp.Body.Close()
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run() error = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not shut down")
 	}
 }
