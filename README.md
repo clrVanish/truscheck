@@ -4,7 +4,8 @@ Minimal Go HTTP service with a health check endpoint.
 
 ## Requirements
 
-- Go 1.27.4 or later.
+- Go 1.27.4 or later
+- Docker Desktop
 
 ## Running
 
@@ -33,6 +34,34 @@ $env:LOG_LEVEL = "DEBUG"
 
 go run .
 ```
+
+## PostgreSQL
+
+Copy `.env.example` to `.env` and set your database password.
+
+Start PostgreSQL:
+
+```powershell
+docker compose up -d --wait
+```
+
+Check status:
+
+```powershell
+docker compose ps
+```
+
+Connection parameters: `localhost:5432`, database `truscheck`, user `truscheck`.
+
+Stop PostgreSQL:
+
+```powershell
+docker compose down
+```
+
+Data is stored in a Docker volume and survives container removal.
+
+**Warning:** `docker compose down -v` deletes the database volume and all stored data.
 
 ## Health check
 
