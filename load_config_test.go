@@ -12,6 +12,20 @@ func setConfigEnv(t *testing.T, addr, level string) {
 
 	t.Setenv(envHTTPAddr, addr)
 	t.Setenv(envLogLevel, level)
+	t.Setenv(envDBPassword, "test-password")
+
+	for _, key := range []string{
+		envDBHost,
+		envDBPort,
+		envDBName,
+		envDBUser,
+		envDBSSLMode,
+	} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestLoadConfig(t *testing.T) {
@@ -207,6 +221,150 @@ func TestLoadConfigLogLevel(t *testing.T) {
 
 			if *gotConfig.LogLevel != tc.wantLevel {
 				t.Errorf("loadConfig() LogLevel = %s, want %s", *gotConfig.LogLevel, tc.wantLevel)
+			}
+		})
+	}
+}
+
+func TestLoadDBConfig(t *testing.T) {
+	tests := []struct {
+		name       string
+		setEnv     func(t *testing.T)
+		wantConfig dbConfig
+		wantErr    error
+	}{
+		{
+			name: "default values",
+			setEnv: func(t *testing.T) {
+				for _, key := range []string{
+					envDBHost,
+					envDBPort,
+					envDBName,
+					envDBUser,
+					envDBSSLMode,
+				} {
+					t.Setenv(key, "")
+					if err := os.Unsetenv(key); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Setenv(envDBPassword, "test-password")
+			},
+			wantConfig: dbConfig{
+				Host:     defaultDBHost,
+				Port:     defaultDBPort,
+				Name:     defaultDBName,
+				User:     defaultDBUser,
+				Password: "test-password",
+				SSLMode:  defaultDBSSLMode,
+			},
+		},
+		{
+			name: "custom values",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBHost, "db.example.com")
+				t.Setenv(envDBPort, "5433")
+				t.Setenv(envDBName, "custom_db")
+				t.Setenv(envDBUser, "custom_user")
+				t.Setenv(envDBPassword, "custom_password")
+				t.Setenv(envDBSSLMode, dbSSLModeRequire)
+			},
+			wantConfig: dbConfig{
+				Host:     "db.example.com",
+				Port:     "5433",
+				Name:     "custom_db",
+				User:     "custom_user",
+				Password: "custom_password",
+				SSLMode:  dbSSLModeRequire,
+			},
+		},
+		{
+			name: "missing password",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "")
+				if err := os.Unsetenv(envDBPassword); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: errMissingDBPassword,
+		},
+		{
+			name: "empty password",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "")
+			},
+			wantErr: errMissingDBPassword,
+		},
+		{
+			name: "invalid ssl mode",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "test-password")
+				t.Setenv(envDBSSLMode, "bogus")
+			},
+			wantErr: errInvalidDBSSLMode,
+		},
+		{
+			name: "empty ssl mode",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "test-password")
+				t.Setenv(envDBSSLMode, "")
+			},
+			wantErr: errInvalidDBSSLMode,
+		},
+		{
+			name: "empty host",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "test-password")
+				t.Setenv(envDBHost, "")
+			},
+			wantErr: errEmptyDBVariable,
+		},
+		{
+			name: "empty port",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "test-password")
+				t.Setenv(envDBPort, "")
+			},
+			wantErr: errEmptyDBVariable,
+		},
+		{
+			name: "empty name",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "test-password")
+				t.Setenv(envDBName, "")
+			},
+			wantErr: errEmptyDBVariable,
+		},
+		{
+			name: "empty user",
+			setEnv: func(t *testing.T) {
+				t.Setenv(envDBPassword, "test-password")
+				t.Setenv(envDBUser, "")
+			},
+			wantErr: errEmptyDBVariable,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setEnv(t)
+
+			gotConfig, err := loadDBConfig()
+
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("loadDBConfig() error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("loadDBConfig() error = %v, want nil", err)
+			}
+
+			if gotConfig != tc.wantConfig {
+				t.Errorf("loadDBConfig() config = %+v, want %+v", gotConfig, tc.wantConfig)
 			}
 		})
 	}
