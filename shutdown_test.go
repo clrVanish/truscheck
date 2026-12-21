@@ -19,7 +19,7 @@ func TestRunServerShutdown(t *testing.T) {
 	}
 
 	server := &http.Server{
-		Handler: newHandler(),
+		Handler: newHandler(nil),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -171,7 +171,7 @@ func TestRunServerLogsShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server := &http.Server{Handler: newHandler()}
+	server := &http.Server{Handler: newHandler(nil)}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
