@@ -4,12 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func testOpenDB(ctx context.Context, _ dbConfig) (*pgxpool.Pool, error) {
+	return pgxpool.New(ctx, "postgres://test:test@localhost:5432/test?sslmode=disable")
+}
 
 func TestRunReturnsServerError(t *testing.T) {
 	setConfigEnv(t, ":5000", logLevelInfo)
@@ -21,7 +28,7 @@ func TestRunReturnsServerError(t *testing.T) {
 		return nil, wantErr
 	}
 
-	err := run(context.Background(), listen, &output)
+	err := run(context.Background(), listen, testOpenDB, &output)
 
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("run() error = %v, want %v", err, wantErr)
@@ -47,7 +54,7 @@ func TestRunUsesConfiguredLogLevel(t *testing.T) {
 		return nil, errors.New("server failed")
 	}
 
-	err := run(context.Background(), listen, &output)
+	err := run(context.Background(), listen, testOpenDB, &output)
 
 	if err == nil {
 		t.Fatal("run() error = nil, want server error")
@@ -97,7 +104,7 @@ func TestRunDoesNotStartServerWithInvalidConfig(t *testing.T) {
 				return nil, nil
 			}
 
-			err := run(context.Background(), listen, &output)
+			err := run(context.Background(), listen, testOpenDB, &output)
 
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("run() error = %v, want %v", err, tc.wantErr)
@@ -134,7 +141,7 @@ func TestRunWithContext(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		done <- run(ctx, listen, &output)
+		done <- run(ctx, listen, testOpenDB, &output)
 	}()
 
 	client := &http.Client{Timeout: time.Second}
@@ -171,5 +178,136 @@ func TestRunWithContext(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not shut down")
+	}
+}
+
+func TestRunDoesNotStartServerWhenDatabaseConnectionFails(t *testing.T) {
+	setConfigEnv(t, ":5000", logLevelInfo)
+
+	var output bytes.Buffer
+
+	dbErr := errors.New("database connection failed")
+
+	openDB := func(context.Context, dbConfig) (*pgxpool.Pool, error) {
+		return nil, dbErr
+	}
+
+	listenCalled := false
+
+	listen := func(_, _ string) (net.Listener, error) {
+		listenCalled = true
+		return nil, nil
+	}
+
+	err := run(context.Background(), listen, openDB, &output)
+
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("run() error = %v, want %v", err, dbErr)
+	}
+
+	if listenCalled {
+		t.Error("HTTP server should not start when database connection fails")
+	}
+
+	if !strings.Contains(output.String(), "failed to connect to database") {
+		t.Errorf("missing database connection error log: %s", output.String())
+	}
+}
+
+func TestRunLogsDatabaseConnection(t *testing.T) {
+	const secret = "secret-marker-password"
+
+	setConfigEnv(t, ":5000", logLevelInfo)
+	t.Setenv(envDBHost, "db.example.com")
+	t.Setenv(envDBPort, "5433")
+	t.Setenv(envDBName, "custom_db")
+	t.Setenv(envDBPassword, secret)
+
+	var output bytes.Buffer
+
+	listen := func(_, _ string) (net.Listener, error) {
+		return nil, errors.New("listen failed")
+	}
+
+	if err := run(context.Background(), listen, testOpenDB, &output); err == nil {
+		t.Fatal("run() error = nil, want listen error")
+	}
+
+	logs := output.String()
+
+	for _, want := range []string{
+		"connected to database",
+		"db.example.com",
+		"5433",
+		"custom_db",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs do not contain %q: %s", want, logs)
+		}
+	}
+
+	if strings.Contains(logs, secret) {
+		t.Errorf("logs must not contain the database password: %s", logs)
+	}
+}
+
+func TestRunClosesPoolWhenListenFails(t *testing.T) {
+	setConfigEnv(t, ":5000", logLevelInfo)
+
+	var pool *pgxpool.Pool
+
+	openDB := func(ctx context.Context, cfg dbConfig) (*pgxpool.Pool, error) {
+		p, err := testOpenDB(ctx, cfg)
+		pool = p
+		return p, err
+	}
+
+	listen := func(_, _ string) (net.Listener, error) {
+		return nil, errors.New("listen failed")
+	}
+
+	if err := run(context.Background(), listen, openDB, io.Discard); err == nil {
+		t.Fatal("run() error = nil, want error")
+	}
+
+	if pool == nil {
+		t.Fatal("openDB was not called")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	_, err := pool.Acquire(ctx)
+	if err == nil {
+		t.Fatal("pool.Acquire() error = nil, want error from closed pool")
+	}
+
+	if !strings.Contains(err.Error(), "closed pool") {
+		t.Errorf("pool.Acquire() error = %v, want closed pool error", err)
+	}
+}
+
+func TestRunDoesNotLogPasswordWhenDatabaseConnectionFails(t *testing.T) {
+	const secret = "secret-marker-password"
+
+	setConfigEnv(t, ":5000", logLevelDebug)
+	t.Setenv(envDBPassword, secret)
+
+	var output bytes.Buffer
+
+	openDB := func(context.Context, dbConfig) (*pgxpool.Pool, error) {
+		return nil, errors.New("database connection failed")
+	}
+
+	listen := func(_, _ string) (net.Listener, error) {
+		return nil, nil
+	}
+
+	if err := run(context.Background(), listen, openDB, &output); err == nil {
+		t.Fatal("run() error = nil, want database error")
+	}
+
+	if strings.Contains(output.String(), secret) {
+		t.Errorf("logs must not contain the database password: %s", output.String())
 	}
 }
