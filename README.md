@@ -1,6 +1,6 @@
 # truscheck
 
-Go backend for Truscheck: HTTP server with a health check endpoint and a PostgreSQL connection pool.
+Go backend for Truscheck: HTTP server with a health check endpoint, user registration and a PostgreSQL connection pool.
 
 ## Requirements
 
@@ -140,6 +140,54 @@ Unknown routes return `404 Not Found`.
 
 Unsupported HTTP methods return `405 Method Not Allowed`.
 
+## API
+
+### User registration
+
+```http
+POST /api/v1/auth/register
+Content-Type: application/json
+
+{"username":"alice_01","email":"alice@example.com","password":"correct horse battery staple"}
+```
+
+Request rules:
+
+- `Content-Type: application/json` is required; media type parameters such as `charset=utf-8` are accepted. A missing or different value returns `415 Unsupported Media Type` with `{"error":"unsupported media type"}`.
+- The request body is limited to 16 KiB; a larger body returns `413 Request Entity Too Large` with `{"error":"request body too large"}`.
+- The body must be one JSON object with exactly the string fields `username`, `email` and `password`. Malformed, unknown-field, trailing or wrong-type JSON and missing or empty values return `400 Bad Request` with `{"error":"invalid request"}`.
+- Validation runs before password hashing and before any database call:
+  - `username` and `email` are normalized and validated with the same rules as the repository (see [Validation rules](#validation-rules));
+  - `password` is taken verbatim: 8 to 128 bytes inclusive (bytes, not runes), surrounding whitespace is not trimmed and no complexity rules are applied for MVP.
+
+Successful response (`201 Created`, `Content-Type: application/json`):
+
+```json
+{"id":"6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60","username":"alice_01","email":"alice@example.com","created_at":"2026-12-26T15:04:05.123456789Z"}
+```
+
+Only `id`, `username`, `email` and `created_at` (UTC, RFC3339Nano) are returned; the password and its hash are never included.
+
+Registration handler errors are static JSON `{"error":"..."}` with `Content-Type: application/json`:
+
+| Case | Status | Body |
+|---|---|---|
+| Malformed, unknown-field or trailing JSON, missing fields, invalid username/email/password | `400 Bad Request` | `{"error":"invalid request"}` |
+| Username or email already registered (PostgreSQL unique violation `23505`) | `409 Conflict` | `{"error":"username or email already exists"}` |
+| Request body larger than 16 KiB | `413 Request Entity Too Large` | `{"error":"request body too large"}` |
+| Missing or non-JSON `Content-Type` | `415 Unsupported Media Type` | `{"error":"unsupported media type"}` |
+| Any other failure (hashing, database, timeout) | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+The `409` body is identical for duplicate usernames and duplicate emails and does not name the conflicting field or database constraint. The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the registration path (for example `GET /api/v1/auth/register`, with `Allow: POST`) remain the standard `ServeMux` plain-text responses, not JSON.
+
+Logging: a successful registration logs `user registered` with `user_id` and `created_at` (UTC). Server-side failures log `user registration failed` with the error cause. Request bodies, passwords and password hashes are never logged, and client errors (`400`, `409`, `413`, `415`) are not logged with request values.
+
+Password hashing: Argon2id via `golang.org/x/crypto/argon2` with centralized parameters in `internal/auth` (`m=65536` KiB / 64 MiB, `t=3`, `p=2`, random 16-byte salt per password, 32-byte key). The hash is stored as a PHC string `$argon2id$v=19$m=65536,t=3,p=2$<salt>$<key>` with unpadded base64 salt and key. Only the hash is stored in `users.password_hash`; the plaintext password is never stored.
+
+Password verification (checking a password against the stored hash) is not implemented yet.
+
 ## Users schema and model
 
 | Column | Type | Constraints |
@@ -152,7 +200,7 @@ Unsupported HTTP methods return `405 Method Not Allowed`.
 
 IDs are UUID v4 generated in Go (`github.com/google/uuid`). `created_at` is set by the database and returned in UTC.
 
-Only a password hash is stored, never a plaintext password. The hash is provided by the caller (hashing is not implemented yet), stored verbatim and excluded from JSON.
+Only a password hash is stored, never a plaintext password. Registration computes the Argon2id hash in `internal/auth` (see [User registration](#user-registration)); the repository still accepts a precomputed hash, stores it verbatim and excludes it from JSON.
 
 ### Validation rules
 
@@ -170,7 +218,7 @@ Package `internal/user` provides `Create`, `GetByID`, `GetByEmail` and `GetByUse
 - A missing user returns an error matching both `ErrNotFound` and `pgx.ErrNoRows`.
 - Other database errors keep their cause (for example `*pgconn.PgError` with code `23505` for duplicates) and never match `ErrNotFound`.
 
-There are no HTTP endpoints for users yet.
+User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)). Login, tokens and other user endpoints are not implemented yet.
 
 ## Testing
 
@@ -228,18 +276,26 @@ go test -run TestMigrations -v .
 
 Each test uses only `TEST_DB_*`, creates and drops its own temporary database in `t.Cleanup` (even on failure), and writes migrations to a temp directory. Use a dedicated test user/database, not the development database.
 
-### User tests
+### User, password and registration tests
 
 Unit tests need no database:
 
 ```powershell
 go test -v ./internal/user
+go test -v ./internal/auth
 ```
 
-Migration and repository integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
+Registration handler tests use `httptest` with a stub repository and password hasher, so they need no database; integration tests for the endpoint are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
 
 ```powershell
-go test -run 'TestUsers|TestUserRepository' -v .
+go test -run TestRegister -v .
+go test -run TestRegisterIntegration -v .
+```
+
+Migration, repository and registration integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
+
+```powershell
+go test -run 'TestUsers|TestUserRepository|TestRegisterIntegration' -v .
 ```
 
 Without `TEST_DB_*`, tests that need a database are skipped.
