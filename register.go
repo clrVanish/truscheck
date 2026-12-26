@@ -26,7 +26,7 @@ const (
 	msgInvalidRequest       = "invalid request"
 	msgUnsupportedMediaType = "unsupported media type"
 	msgRequestBodyTooLarge  = "request body too large"
-	msgUserAlreadyExists    = "username or email already exists"
+	msgUserAlreadyExists    = "username already exists"
 	msgInternalServerError  = "internal server error"
 )
 
@@ -34,15 +34,15 @@ var errTrailingJSON = errors.New("unexpected trailing JSON content")
 
 type registerRequest struct {
 	Username string `json:"username"`
-	Email    string `json:"email"`
 	Password string `json:"password"`
 }
 
 type registerResponse struct {
-	ID        string    `json:"id"`
-	Username  string    `json:"username"`
-	Email     string    `json:"email"`
-	CreatedAt time.Time `json:"created_at"`
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	City         string    `json:"city"`
+	CreatedAt    time.Time `json:"created_at"`
+	RecoveryCode string    `json:"recovery_code"`
 }
 
 type errorResponse struct {
@@ -53,19 +53,25 @@ type userCreator interface {
 	Create(context.Context, user.CreateUserParams) (user.User, error)
 }
 
-type passwordHasher func(string) (string, error)
+type secretHasher func(string) (string, error)
+
+type recoveryCodeGenerator func() (string, error)
 
 type registerHandler struct {
-	users        userCreator
-	hashPassword passwordHasher
-	logger       *slog.Logger
+	users                userCreator
+	generateRecoveryCode recoveryCodeGenerator
+	hashPassword         secretHasher
+	hashRecoveryCode     secretHasher
+	logger               *slog.Logger
 }
 
-func newRegisterHandler(users userCreator, hashPassword passwordHasher, logger *slog.Logger) http.Handler {
+func newRegisterHandler(users userCreator, generateRecoveryCode recoveryCodeGenerator, hashPassword secretHasher, hashRecoveryCode secretHasher, logger *slog.Logger) http.Handler {
 	return &registerHandler{
-		users:        users,
-		hashPassword: hashPassword,
-		logger:       logger,
+		users:                users,
+		generateRecoveryCode: generateRecoveryCode,
+		hashPassword:         hashPassword,
+		hashRecoveryCode:     hashRecoveryCode,
+		logger:               logger,
 	}
 }
 
@@ -90,18 +96,24 @@ func (h *registerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	normalizedEmail, err := user.NormalizeEmail(req.Email)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, msgInvalidRequest)
-		return
-	}
-
 	if err := auth.ValidatePassword(req.Password); err != nil {
 		writeError(w, http.StatusBadRequest, msgInvalidRequest)
 		return
 	}
 
-	hash, err := h.hashPassword(req.Password)
+	recoveryCode, err := h.generateRecoveryCode()
+	if err != nil {
+		h.writeServerError(w, err)
+		return
+	}
+
+	recoveryCodeHash, err := h.hashRecoveryCode(recoveryCode)
+	if err != nil {
+		h.writeServerError(w, err)
+		return
+	}
+
+	passwordHash, err := h.hashPassword(req.Password)
 	if err != nil {
 		h.writeServerError(w, err)
 		return
@@ -111,9 +123,9 @@ func (h *registerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	created, err := h.users.Create(ctx, user.CreateUserParams{
-		Username:     normalizedUsername,
-		Email:        normalizedEmail,
-		PasswordHash: hash,
+		Username:         normalizedUsername,
+		PasswordHash:     passwordHash,
+		RecoveryCodeHash: recoveryCodeHash,
 	})
 	if err != nil {
 		h.writeCreateError(w, err)
@@ -126,17 +138,18 @@ func (h *registerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	)
 
 	writeJSON(w, http.StatusCreated, registerResponse{
-		ID:        created.ID.String(),
-		Username:  created.Username,
-		Email:     created.Email,
-		CreatedAt: created.CreatedAt.UTC(),
+		ID:           created.ID.String(),
+		Username:     created.Username,
+		City:         created.City,
+		CreatedAt:    created.CreatedAt.UTC(),
+		RecoveryCode: recoveryCode,
 	})
 }
 
 func (h *registerHandler) writeCreateError(w http.ResponseWriter, err error) {
 	if errors.Is(err, user.ErrInvalidUsername) ||
-		errors.Is(err, user.ErrInvalidEmail) ||
-		errors.Is(err, user.ErrInvalidPasswordHash) {
+		errors.Is(err, user.ErrInvalidPasswordHash) ||
+		errors.Is(err, user.ErrInvalidRecoveryCodeHash) {
 		writeError(w, http.StatusBadRequest, msgInvalidRequest)
 		return
 	}
