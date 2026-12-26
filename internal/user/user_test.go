@@ -39,21 +39,21 @@ func TestNormalizeUsername(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := normalizeUsername(tc.input)
+			got, err := NormalizeUsername(tc.input)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("normalizeUsername(%q) error = nil, want error", tc.input)
+					t.Fatalf("NormalizeUsername(%q) error = nil, want error", tc.input)
 				}
 				if !errors.Is(err, ErrInvalidUsername) {
-					t.Fatalf("normalizeUsername(%q) error = %v, want ErrInvalidUsername", tc.input, err)
+					t.Fatalf("NormalizeUsername(%q) error = %v, want ErrInvalidUsername", tc.input, err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("normalizeUsername(%q) error = %v", tc.input, err)
+				t.Fatalf("NormalizeUsername(%q) error = %v", tc.input, err)
 			}
 			if got != tc.want {
-				t.Fatalf("normalizeUsername(%q) = %q, want %q", tc.input, got, tc.want)
+				t.Fatalf("NormalizeUsername(%q) = %q, want %q", tc.input, got, tc.want)
 			}
 		})
 	}
@@ -98,21 +98,21 @@ func TestNormalizeEmail(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := normalizeEmail(tc.input)
+			got, err := NormalizeEmail(tc.input)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("normalizeEmail(%q) error = nil, want error", tc.input)
+					t.Fatalf("NormalizeEmail(%q) error = nil, want error", tc.input)
 				}
 				if !errors.Is(err, ErrInvalidEmail) {
-					t.Fatalf("normalizeEmail(%q) error = %v, want ErrInvalidEmail", tc.input, err)
+					t.Fatalf("NormalizeEmail(%q) error = %v, want ErrInvalidEmail", tc.input, err)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("normalizeEmail(%q) error = %v", tc.input, err)
+				t.Fatalf("NormalizeEmail(%q) error = %v", tc.input, err)
 			}
 			if got != tc.want {
-				t.Fatalf("normalizeEmail(%q) = %q, want %q", tc.input, got, tc.want)
+				t.Fatalf("NormalizeEmail(%q) = %q, want %q", tc.input, got, tc.want)
 			}
 		})
 	}
