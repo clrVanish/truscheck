@@ -22,11 +22,11 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 }
 
 func (r *Repository) Create(ctx context.Context, params CreateUserParams) (User, error) {
-	normUsername, err := normalizeUsername(params.Username)
+	normUsername, err := NormalizeUsername(params.Username)
 	if err != nil {
 		return User{}, err
 	}
-	normEmail, err := normalizeEmail(params.Email)
+	normEmail, err := NormalizeEmail(params.Email)
 	if err != nil {
 		return User{}, err
 	}
@@ -55,7 +55,7 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (User, error) {
 }
 
 func (r *Repository) GetByEmail(ctx context.Context, email string) (User, error) {
-	normEmail, err := normalizeEmail(email)
+	normEmail, err := NormalizeEmail(email)
 	if err != nil {
 		return User{}, err
 	}
@@ -66,7 +66,7 @@ func (r *Repository) GetByEmail(ctx context.Context, email string) (User, error)
 }
 
 func (r *Repository) GetByUsername(ctx context.Context, username string) (User, error) {
-	normUsername, err := normalizeUsername(username)
+	normUsername, err := NormalizeUsername(username)
 	if err != nil {
 		return User{}, err
 	}
