@@ -95,7 +95,7 @@ Data is stored in a Docker volume and survives container removal.
 
 ## Database migrations
 
-Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/` (empty until the first schema change; until then `migrate-up`/`migrate-status` report `no migration files found`). They run only via these explicit commands, never at startup or from HTTP requests:
+Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/`. The first one, `00001_create_users.sql`, creates the `users` table. They run only via these explicit commands, never at startup or from HTTP requests:
 
 ```powershell
 make migrate-up        # apply pending migrations
@@ -117,7 +117,7 @@ On Windows, `make` runs recipes via `cmd.exe`, which can corrupt `%` sequences s
 go tool goose -env=none -dir internal/db/migrations postgres "<DB_DSN>" up
 ```
 
-Create a migration with `go tool goose -s -dir internal/db/migrations create <name> sql` -> `00001_<name>.sql`. Use `-- +goose Up` and mandatory `-- +goose Down`; end every statement with `;`; migrations are transactional by default (`-- +goose NO TRANSACTION` only when needed). Never edit applied migrations or put secrets in them.
+Create a migration with `go tool goose -s -dir internal/db/migrations create <name> sql` -> the next sequential file, e.g. `00002_<name>.sql`. Use `-- +goose Up` and mandatory `-- +goose Down`; end every statement with `;`; migrations are transactional by default (`-- +goose NO TRANSACTION` only when needed). Never edit applied migrations or put secrets in them.
 
 Down migrations revert schema but cannot restore dropped or overwritten data; document this limitation in a comment when it applies.
 
@@ -139,6 +139,38 @@ ok
 Unknown routes return `404 Not Found`.
 
 Unsupported HTTP methods return `405 Method Not Allowed`.
+
+## Users schema and model
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `UUID` | primary key |
+| `username` | `TEXT` | `NOT NULL`, unique on `lower(username)` |
+| `email` | `TEXT` | `NOT NULL`, unique on `lower(email)` |
+| `password_hash` | `TEXT` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+
+IDs are UUID v4 generated in Go (`github.com/google/uuid`). `created_at` is set by the database and returned in UTC.
+
+Only a password hash is stored, never a plaintext password. The hash is provided by the caller (hashing is not implemented yet), stored verbatim and excluded from JSON.
+
+### Validation rules
+
+Usernames and emails are case-insensitive: surrounding whitespace is trimmed and the value is lowercased before validation, storage and lookup.
+
+- Username: 3-32 characters from `a-z`, `0-9` and `_`.
+- Email: at most 254 bytes, ASCII only, a bare address accepted by `net/mail`. Display names, quoted local parts, domain literals, backslashes, inner spaces and control characters are rejected. Apostrophes are allowed.
+- Password hash: must not be empty or whitespace only.
+
+### Repository
+
+Package `internal/user` provides `Create`, `GetByID`, `GetByEmail` and `GetByUsername`. All of them take a `context.Context` and use parameterized queries.
+
+- Invalid input returns `ErrInvalidUsername`, `ErrInvalidEmail` or `ErrInvalidPasswordHash` without querying the database.
+- A missing user returns an error matching both `ErrNotFound` and `pgx.ErrNoRows`.
+- Other database errors keep their cause (for example `*pgconn.PgError` with code `23505` for duplicates) and never match `ErrNotFound`.
+
+There are no HTTP endpoints for users yet.
 
 ## Testing
 
@@ -195,3 +227,19 @@ go test -run TestMigrations -v .
 ```
 
 Each test uses only `TEST_DB_*`, creates and drops its own temporary database in `t.Cleanup` (even on failure), and writes migrations to a temp directory. Use a dedicated test user/database, not the development database.
+
+### User tests
+
+Unit tests need no database:
+
+```powershell
+go test -v ./internal/user
+```
+
+Migration and repository integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
+
+```powershell
+go test -run 'TestUsers|TestUserRepository' -v .
+```
+
+Without `TEST_DB_*`, tests that need a database are skipped.
