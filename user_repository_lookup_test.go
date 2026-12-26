@@ -25,8 +25,7 @@ func TestUserRepositoryLookup(t *testing.T) {
 	_, pool := newRepositoryTestEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
-	alice := createLookupUser(t, ctx, repo, "alice", "alice@example.com")
-	obrien := createLookupUser(t, ctx, repo, "obrien", "O'Brien@Example.com")
+	alice := createLookupUser(t, ctx, repo, "alice", "recovery-hash-alice")
 
 	tests := []struct {
 		userLookup
@@ -37,18 +36,6 @@ func TestUserRepositoryLookup(t *testing.T) {
 				return r.GetByID(ctx, alice.ID)
 			}},
 			want: alice,
-		},
-		{
-			userLookup: userLookup{name: "by email normalized", call: func(ctx context.Context, r *user.Repository) (user.User, error) {
-				return r.GetByEmail(ctx, "  ALICE@Example.COM  ")
-			}},
-			want: alice,
-		},
-		{
-			userLookup: userLookup{name: "by email with apostrophe", call: func(ctx context.Context, r *user.Repository) (user.User, error) {
-				return r.GetByEmail(ctx, "  o'BRIEN@example.COM ")
-			}},
-			want: obrien,
 		},
 		{
 			userLookup: userLookup{name: "by username normalized", call: func(ctx context.Context, r *user.Repository) (user.User, error) {
@@ -77,7 +64,7 @@ func TestUserRepositoryLookupNotFound(t *testing.T) {
 	_, pool := newRepositoryTestEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
-	createLookupUser(t, ctx, repo, "alice", "alice@example.com")
+	createLookupUser(t, ctx, repo, "alice", "recovery-hash-alice")
 
 	for _, tc := range unknownUserLookups() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,16 +91,6 @@ func TestUserRepositoryLookupRejectsInvalidInput(t *testing.T) {
 		lookup  func() (user.User, error)
 		wantErr error
 	}{
-		{
-			name:    "invalid email",
-			lookup:  func() (user.User, error) { return repo.GetByEmail(ctx, "not-an-email") },
-			wantErr: user.ErrInvalidEmail,
-		},
-		{
-			name:    "hostile email",
-			lookup:  func() (user.User, error) { return repo.GetByEmail(ctx, "a@example.com' OR '1'='1") },
-			wantErr: user.ErrInvalidEmail,
-		},
 		{
 			name:    "invalid username",
 			lookup:  func() (user.User, error) { return repo.GetByUsername(ctx, "ab") },
@@ -179,22 +156,19 @@ func unknownUserLookups() []userLookup {
 		{name: "by id", call: func(ctx context.Context, r *user.Repository) (user.User, error) {
 			return r.GetByID(ctx, uuid.New())
 		}},
-		{name: "by email", call: func(ctx context.Context, r *user.Repository) (user.User, error) {
-			return r.GetByEmail(ctx, "nobody@example.com")
-		}},
 		{name: "by username", call: func(ctx context.Context, r *user.Repository) (user.User, error) {
 			return r.GetByUsername(ctx, "nobody")
 		}},
 	}
 }
 
-func createLookupUser(t *testing.T, ctx context.Context, repo *user.Repository, username, email string) user.User {
+func createLookupUser(t *testing.T, ctx context.Context, repo *user.Repository, username, recoveryHash string) user.User {
 	t.Helper()
 
 	created, err := repo.Create(ctx, user.CreateUserParams{
-		Username:     username,
-		Email:        email,
-		PasswordHash: "hash-" + username,
+		Username:         username,
+		PasswordHash:     "hash-" + username,
+		RecoveryCodeHash: recoveryHash,
 	})
 	if err != nil {
 		t.Fatalf("Create(%q) error = %v", username, err)
@@ -205,7 +179,8 @@ func createLookupUser(t *testing.T, ctx context.Context, repo *user.Repository, 
 func assertSameUser(t *testing.T, got, want user.User) {
 	t.Helper()
 
-	if got.ID != want.ID || got.Username != want.Username || got.Email != want.Email || got.PasswordHash != want.PasswordHash {
+	if got.ID != want.ID || got.Username != want.Username || got.City != want.City ||
+		got.PasswordHash != want.PasswordHash || got.RecoveryCodeHash != want.RecoveryCodeHash {
 		t.Errorf("user = %+v, want %+v", got, want)
 	}
 	if !got.CreatedAt.Equal(want.CreatedAt) {
