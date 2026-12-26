@@ -6,6 +6,7 @@ Go backend for Truscheck: HTTP server with a health check endpoint and a Postgre
 
 - Go 1.27.4 or later
 - Docker Desktop
+- GNU Make (for migration commands; on Windows, for example, install `ezwinports.make` via winget)
 
 ## Running
 
@@ -92,6 +93,34 @@ Data is stored in a Docker volume and survives container removal.
 
 **Warning:** `docker compose down -v` deletes the database volume and all stored data.
 
+## Database migrations
+
+Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/` (empty until the first schema change; until then `migrate-up`/`migrate-status` report `no migration files found`). They run only via these explicit commands, never at startup or from HTTP requests:
+
+```powershell
+make migrate-up        # apply pending migrations
+make migrate-down      # roll back the last migration
+make migrate-status    # show migration status
+make migrate-validate  # check file structure (no DB)
+```
+
+Targets reuse the application's `DB_*` variables (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSLMODE`) and the same defaults (`localhost`, `5432`, `truscheck`, `truscheck`, `disable`); only `DB_PASSWORD` is required. For passwords with URI-reserved characters (`@ : / % # ? & + =`), percent-encode them into `DB_DSN`, e.g. `p@ss/word` -> `p%40ss%2Fword`:
+
+```powershell
+$env:DB_DSN = "postgres://truscheck:p%40ss%2Fword@localhost:5432/truscheck?sslmode=disable"
+make migrate-up
+```
+
+On Windows, `make` runs recipes via `cmd.exe`, which can corrupt `%` sequences such as `%40` in `DB_DSN`; use Git Bash/MSYS2 or call goose directly:
+
+```powershell
+go tool goose -env=none -dir internal/db/migrations postgres "<DB_DSN>" up
+```
+
+Create a migration with `go tool goose -s -dir internal/db/migrations create <name> sql` -> `00001_<name>.sql`. Use `-- +goose Up` and mandatory `-- +goose Down`; end every statement with `;`; migrations are transactional by default (`-- +goose NO TRANSACTION` only when needed). Never edit applied migrations or put secrets in them.
+
+Down migrations revert schema but cannot restore dropped or overwritten data; document this limitation in a comment when it applies.
+
 ## Health check
 
 ```http
@@ -150,3 +179,19 @@ $env:TEST_DB_PASSWORD = "your-password"
 
 go test -run TestNewDBPool$ -v .
 ```
+
+### Migration integration tests
+
+`migrations_test.go` tests clean apply, idempotent re-run, rollback, error propagation, and transaction rollback. Skipped unless `TEST_DB_*` are set; `TEST_DB_USER` needs `CREATEDB`:
+
+```powershell
+$env:TEST_DB_HOST = "localhost"
+$env:TEST_DB_PORT = "5432"
+$env:TEST_DB_NAME = "truscheck_test"
+$env:TEST_DB_USER = "truscheck_test"
+$env:TEST_DB_PASSWORD = "your-test-password"
+
+go test -run TestMigrations -v .
+```
+
+Each test uses only `TEST_DB_*`, creates and drops its own temporary database in `t.Cleanup` (even on failure), and writes migrations to a temp directory. Use a dedicated test user/database, not the development database.
