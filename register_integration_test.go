@@ -30,7 +30,7 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 		passwordMark = "Integr4t10n"
 	)
 
-	body := `{"username":"  Integ_User  ","email":"  Integ@Example.COM  ","password":"` + rawPassword + `"}`
+	body := `{"username":"  Integ_User  ","password":"` + rawPassword + `"}`
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newRegisterRequest(body, "application/json"))
@@ -48,7 +48,7 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 		t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
 	}
 
-	wantKeys := []string{"id", "username", "email", "created_at"}
+	wantKeys := []string{"id", "username", "city", "created_at", "recovery_code"}
 	if len(payload) != len(wantKeys) {
 		t.Fatalf("response keys = %v, want exactly %v", payload, wantKeys)
 	}
@@ -73,8 +73,13 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 		t.Errorf("response username = %v, want %q", payload["username"], "integ_user")
 	}
 
-	if payload["email"] != "integ@example.com" {
-		t.Errorf("response email = %v, want %q", payload["email"], "integ@example.com")
+	if payload["city"] != "Другой" {
+		t.Errorf("response city = %v, want %q", payload["city"], "Другой")
+	}
+
+	recoveryCode, ok := payload["recovery_code"].(string)
+	if !ok || recoveryCode == "" {
+		t.Fatalf("response recovery_code = %v, want non-empty string", payload["recovery_code"])
 	}
 
 	rawCreatedAt, ok := payload["created_at"].(string)
@@ -88,17 +93,18 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 	}
 
 	var (
-		persistedUsername  string
-		persistedEmail     string
-		persistedHash      string
-		persistedCreatedAt time.Time
+		persistedUsername     string
+		persistedCity         string
+		persistedPasswordHash string
+		persistedRecoveryHash string
+		persistedCreatedAt    time.Time
 	)
 
 	err = db.QueryRowContext(ctx, `
-		SELECT username, email, password_hash, created_at
+		SELECT username, city, password_hash, recovery_code_hash, created_at
 		FROM users
 		WHERE id = $1::uuid
-	`, id.String()).Scan(&persistedUsername, &persistedEmail, &persistedHash, &persistedCreatedAt)
+	`, id.String()).Scan(&persistedUsername, &persistedCity, &persistedPasswordHash, &persistedRecoveryHash, &persistedCreatedAt)
 	if err != nil {
 		t.Fatalf("query persisted user: %v", err)
 	}
@@ -107,16 +113,24 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 		t.Errorf("persisted username = %q, want %q", persistedUsername, "integ_user")
 	}
 
-	if persistedEmail != "integ@example.com" {
-		t.Errorf("persisted email = %q, want %q", persistedEmail, "integ@example.com")
+	if persistedCity != "Другой" {
+		t.Errorf("persisted city = %q, want %q", persistedCity, "Другой")
 	}
 
-	if !strings.HasPrefix(persistedHash, "$argon2id$v=19$m=65536,t=3,p=2$") {
-		t.Errorf("persisted password_hash = %q, want Argon2id PHC string", persistedHash)
+	if !strings.HasPrefix(persistedPasswordHash, "$argon2id$v=19$m=65536,t=3,p=2$") {
+		t.Errorf("persisted password_hash = %q, want Argon2id PHC string", persistedPasswordHash)
 	}
 
-	if persistedHash == rawPassword || persistedHash == trimmedPass {
-		t.Errorf("persisted password_hash = %q, must differ from raw and trimmed password", persistedHash)
+	if persistedPasswordHash == rawPassword || persistedPasswordHash == trimmedPass {
+		t.Errorf("persisted password_hash = %q, must differ from raw and trimmed password", persistedPasswordHash)
+	}
+
+	if !strings.HasPrefix(persistedRecoveryHash, "$argon2id$v=19$m=65536,t=3,p=2$") {
+		t.Errorf("persisted recovery_code_hash = %q, want Argon2id PHC string", persistedRecoveryHash)
+	}
+
+	if persistedRecoveryHash == recoveryCode {
+		t.Errorf("persisted recovery_code_hash = %q, must differ from plaintext recovery code", persistedRecoveryHash)
 	}
 
 	if !responseCreatedAt.Equal(persistedCreatedAt) {
@@ -124,7 +138,8 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 	}
 
 	assertNoSecretLeaks(t, response.Body.String(),
-		passwordMark, trimmedPass, rawPassword, persistedHash, "password_hash", "password")
+		passwordMark, trimmedPass, rawPassword, persistedPasswordHash, persistedRecoveryHash,
+		"password_hash", "password", "recovery_code_hash")
 
 	if got := countUsersRows(t, ctx, db); got != 1 {
 		t.Errorf("users row count = %d, want 1", got)
@@ -135,8 +150,8 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 	}
 
 	assertNoSecretLeaks(t, logs.String(),
-		passwordMark, trimmedPass, rawPassword, persistedHash,
-		"integ_user", "integ@example.com", "password_hash")
+		passwordMark, trimmedPass, rawPassword, persistedPasswordHash, recoveryCode, persistedRecoveryHash,
+		"integ_user", "password_hash", "recovery_code_hash")
 
 	records := decodeLogRecords(t, &logs)
 
@@ -175,7 +190,7 @@ func TestRegisterIntegrationConflict(t *testing.T) {
 
 	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
 
-	baseBody := `{"username":"Alice_01","email":"alice@example.com","password":"  BaseP4ssword  "}`
+	baseBody := `{"username":"Alice_01","password":"  BaseP4ssword  "}`
 	baseResponse := httptest.NewRecorder()
 
 	handler.ServeHTTP(baseResponse, newRegisterRequest(baseBody, "application/json"))
@@ -190,13 +205,8 @@ func TestRegisterIntegrationConflict(t *testing.T) {
 		passwordKey string
 	}{
 		{
-			name:        "duplicate email different case",
-			body:        `{"username":"bob_01","email":"ALICE@EXAMPLE.COM","password":"  DupP4ssword1  "}`,
-			passwordKey: "DupP4ssword1",
-		},
-		{
 			name:        "duplicate username different case",
-			body:        `{"username":"  alice_01  ","email":"bob@example.com","password":"  DupP4ssword2  "}`,
+			body:        `{"username":"  alice_01  ","password":"  DupP4ssword2  "}`,
 			passwordKey: "DupP4ssword2",
 		},
 	}
@@ -222,12 +232,13 @@ func TestRegisterIntegrationConflict(t *testing.T) {
 				t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
 			}
 
-			if len(payload) != 1 || payload["error"] != "username or email already exists" {
-				t.Errorf("response body = %v, want {\"error\":\"username or email already exists\"}", payload)
+			if len(payload) != 1 || payload["error"] != "username already exists" {
+				t.Errorf("response body = %v, want {\"error\":\"username already exists\"}", payload)
 			}
 
 			assertNoSecretLeaks(t, response.Body.String(),
-				"23505", "users_email_lower_key", "users_username_lower_key", "insert user", tc.passwordKey)
+				"23505", "users_email_lower_key", "users_username_lower_key", "insert user",
+				"recovery_code_hash", "recovery_code", tc.passwordKey)
 
 			conflictBodies = append(conflictBodies, strings.TrimSpace(response.Body.String()))
 
@@ -237,13 +248,13 @@ func TestRegisterIntegrationConflict(t *testing.T) {
 		})
 	}
 
-	if len(conflictBodies) != 2 || conflictBodies[0] != conflictBodies[1] {
-		t.Errorf("conflict response bodies = %q, want identical neutral body", conflictBodies)
+	if len(conflictBodies) != 1 || conflictBodies[0] != `{"error":"username already exists"}` {
+		t.Errorf("conflict response bodies = %q, want one neutral body", conflictBodies)
 	}
 
 	assertNoSecretLeaks(t, logs.String(),
-		"BaseP4ssword", "DupP4ssword1", "DupP4ssword2",
-		"alice@example.com", "bob@example.com", "alice_01", "Alice_01", "bob_01",
+		"BaseP4ssword", "DupP4ssword2",
+		"alice_01", "Alice_01", "recovery_code",
 		"23505", "users_email_lower_key", "users_username_lower_key", "insert user")
 
 	records := decodeLogRecords(t, &logs)
@@ -268,7 +279,7 @@ func TestRegisterIntegrationDatabaseFailure(t *testing.T) {
 
 	const passwordMarker = "FailP4ssword"
 
-	body := `{"username":"fail_user","email":"fail@example.com","password":"  ` + passwordMarker + `  "}`
+	body := `{"username":"fail_user","password":"  ` + passwordMarker + `  "}`
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newRegisterRequest(body, "application/json"))
@@ -291,7 +302,8 @@ func TestRegisterIntegrationDatabaseFailure(t *testing.T) {
 	}
 
 	assertNoSecretLeaks(t, response.Body.String(),
-		"closed pool", cfg.Host, cfg.Name, passwordMarker, "fail_user", "fail@example.com", "password_hash")
+		"closed pool", cfg.Host, cfg.Name, passwordMarker, "fail_user",
+		"password_hash", "recovery_code_hash", "recovery_code")
 
 	records := decodeLogRecords(t, &logs)
 
@@ -303,7 +315,7 @@ func TestRegisterIntegrationDatabaseFailure(t *testing.T) {
 		t.Fatalf("user registration failed log records = %d, want 1; logs = %s", len(failed), logs.String())
 	}
 
-	assertNoSecretLeaks(t, logs.String(), passwordMarker, "fail_user", "fail@example.com", "password_hash")
+	assertNoSecretLeaks(t, logs.String(), passwordMarker, "fail_user", "password_hash", "recovery_code_hash", "recovery_code")
 
 	if got := countUsersRows(t, ctx, db); got != 0 {
 		t.Errorf("users row count = %d, want 0", got)
