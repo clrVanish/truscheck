@@ -25,6 +25,11 @@ const (
 	testRegisterHash       = "$argon2id$v=19$m=65536,t=3,p=2$c3R1Yi1zYWx0$c3R1Yi1rZXk"
 	testRegisterHashMarker = "c3R1Yi1zYWx0"
 	testRegisterPassMarker = "Passw0rd"
+	testRecoveryCode       = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+	testRecoveryCodeMarker = "JBSWY3DPEHPK3PXP"
+	testRecoveryHash       = "$argon2id$v=19$m=65536,t=3,p=2$cmVjb3Zlcnktc2FsdA$cmVjb3Zlcnkta2V5"
+	testRecoveryHashMarker = "cmVjb3Zlcnktc2FsdA"
+	testRegisterCity       = "Другой"
 )
 
 type stubUserCreator struct {
@@ -43,20 +48,36 @@ func (s *stubUserCreator) Create(_ context.Context, params user.CreateUserParams
 	return s.created, nil
 }
 
-type stubPasswordHasher struct {
+type stubSecretHasher struct {
 	calls []string
 	hash  string
 	err   error
 }
 
-func (s *stubPasswordHasher) hashPassword(password string) (string, error) {
-	s.calls = append(s.calls, password)
+func (s *stubSecretHasher) hashSecret(secret string) (string, error) {
+	s.calls = append(s.calls, secret)
 
 	if s.err != nil {
 		return "", s.err
 	}
 
 	return s.hash, nil
+}
+
+type stubRecoveryCodeGenerator struct {
+	calls int
+	code  string
+	err   error
+}
+
+func (s *stubRecoveryCodeGenerator) generate() (string, error) {
+	s.calls++
+
+	if s.err != nil {
+		return "", s.err
+	}
+
+	return s.code, nil
 }
 
 func discardLogger() *slog.Logger {
@@ -112,18 +133,20 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 	created := user.User{
 		ID:        uuid.MustParse("6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60"),
 		Username:  "alice_1",
-		Email:     "alice@example.com",
+		City:      testRegisterCity,
 		CreatedAt: time.Date(2026, 12, 26, 15, 4, 5, 123456789, time.UTC),
 	}
 
 	creator := &stubUserCreator{created: created}
-	hasher := &stubPasswordHasher{hash: testRegisterHash}
+	generator := &stubRecoveryCodeGenerator{code: testRecoveryCode}
+	passwordHasher := &stubSecretHasher{hash: testRegisterHash}
+	recoveryHasher := &stubSecretHasher{hash: testRecoveryHash}
 
 	var logs bytes.Buffer
 
-	handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
+	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
 
-	body := `{"username":"  Alice_1  ","email":"  Alice@Example.COM  ","password":"` + testRegisterPassword + `"}`
+	body := `{"username":"  Alice_1  ","password":"` + testRegisterPassword + `"}`
 	request := httptest.NewRequest(http.MethodPost, registerPath, strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
@@ -143,7 +166,13 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 		t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
 	}
 
-	wantKeys := map[string]bool{"id": true, "username": true, "email": true, "created_at": true}
+	wantKeys := map[string]bool{
+		"id":            true,
+		"username":      true,
+		"city":          true,
+		"created_at":    true,
+		"recovery_code": true,
+	}
 	if len(payload) != len(wantKeys) {
 		t.Fatalf("response keys = %v, want exactly %v", payload, wantKeys)
 	}
@@ -162,8 +191,12 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 		t.Errorf("response username = %v, want %q", payload["username"], created.Username)
 	}
 
-	if payload["email"] != created.Email {
-		t.Errorf("response email = %v, want %q", payload["email"], created.Email)
+	if payload["city"] != testRegisterCity {
+		t.Errorf("response city = %v, want %q", payload["city"], testRegisterCity)
+	}
+
+	if payload["recovery_code"] != testRecoveryCode {
+		t.Errorf("response recovery_code = %v, want %q", payload["recovery_code"], testRecoveryCode)
 	}
 
 	rawCreatedAt, ok := payload["created_at"].(string)
@@ -180,13 +213,25 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 		t.Errorf("response created_at = %v, want %v", parsedCreatedAt, created.CreatedAt.UTC())
 	}
 
-	if got := response.Body.String(); strings.Contains(got, testRegisterPassMarker) ||
-		strings.Contains(got, testRegisterHash) || strings.Contains(got, "password") || strings.Contains(got, "hash") {
-		t.Errorf("response body leaks secrets: %s", got)
+	responseText := response.Body.String()
+	assertNoSecretLeaks(t, responseText,
+		testRegisterPassMarker, testRegisterHash, testRegisterHashMarker,
+		testRecoveryHashMarker, "password", "hash", "password_hash", "recovery_code_hash")
+	if got := strings.Count(responseText, testRecoveryCode); got != 1 {
+		t.Errorf("response contains recovery code %d times, want exactly once; body = %s", got, responseText)
 	}
 
-	if len(hasher.calls) != 1 || hasher.calls[0] != testRegisterPassword {
-		t.Errorf("hasher calls = %q, want exactly [%q]", hasher.calls, testRegisterPassword)
+	wantHashCalls := []string{testRecoveryCode}
+	if len(recoveryHasher.calls) != 1 || recoveryHasher.calls[0] != wantHashCalls[0] {
+		t.Errorf("recovery code hasher calls = %q, want exactly %q", recoveryHasher.calls, testRecoveryCode)
+	}
+
+	if generator.calls != 1 {
+		t.Errorf("generator calls = %d, want 1", generator.calls)
+	}
+
+	if len(passwordHasher.calls) != 1 || passwordHasher.calls[0] != testRegisterPassword {
+		t.Errorf("password hasher calls = %q, want exactly [%q]", passwordHasher.calls, testRegisterPassword)
 	}
 
 	if len(creator.calls) != 1 {
@@ -194,9 +239,9 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 	}
 
 	wantParams := user.CreateUserParams{
-		Username:     "alice_1",
-		Email:        "alice@example.com",
-		PasswordHash: testRegisterHash,
+		Username:         "alice_1",
+		PasswordHash:     testRegisterHash,
+		RecoveryCodeHash: testRecoveryHash,
 	}
 	if creator.calls[0] != wantParams {
 		t.Errorf("creator params = %+v, want %+v", creator.calls[0], wantParams)
@@ -229,20 +274,18 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 	}
 
 	gotLogs := logs.String()
-	for _, marker := range []string{testRegisterPassMarker, testRegisterHashMarker, testRegisterHash, "alice", "example.com"} {
-		if strings.Contains(gotLogs, marker) {
-			t.Errorf("logs leak %q: %s", marker, gotLogs)
-		}
-	}
+	assertNoSecretLeaks(t, gotLogs,
+		testRegisterPassMarker, testRegisterHashMarker, testRegisterHash,
+		testRecoveryCode, testRecoveryCodeMarker, testRecoveryHashMarker, testRecoveryHash,
+		"alice", "password_hash", "recovery_code_hash")
 }
 
 func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 	t.Parallel()
 
 	tooLongUsername := strings.Repeat("a", 33)
-	tooLongEmail := strings.Repeat("a", 64) + "@" + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 62)
-	if len(tooLongUsername) != 33 || len(tooLongEmail) != 255 {
-		t.Fatalf("test fixtures have wrong lengths: username=%d email=%d", len(tooLongUsername), len(tooLongEmail))
+	if len(tooLongUsername) != 33 {
+		t.Fatalf("tooLongUsername length = %d, want 33", len(tooLongUsername))
 	}
 
 	tests := []struct {
@@ -251,20 +294,17 @@ func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 	}{
 		{name: "malformed json", body: `{"username":`},
 		{name: "empty object", body: `{}`},
-		{name: "unknown field", body: `{"username":"alice_1","email":"alice@example.com","password":"password123","extra":true}`},
-		{name: "wrong password type", body: `{"username":"alice_1","email":"alice@example.com","password":12345678}`},
-		{name: "null values", body: `{"username":null,"email":null,"password":null}`},
-		{name: "missing username", body: `{"email":"alice@example.com","password":"password123"}`},
-		{name: "missing email", body: `{"username":"alice_1","password":"password123"}`},
-		{name: "missing password", body: `{"username":"alice_1","email":"alice@example.com"}`},
-		{name: "empty fields", body: `{"username":"","email":"","password":""}`},
-		{name: "username too short", body: `{"username":"ab","email":"alice@example.com","password":"password123"}`},
-		{name: "username too long", body: `{"username":"` + tooLongUsername + `","email":"alice@example.com","password":"password123"}`},
-		{name: "username illegal characters", body: `{"username":"al-ice","email":"alice@example.com","password":"password123"}`},
-		{name: "email invalid syntax", body: `{"username":"alice_1","email":"not-an-email","password":"password123"}`},
-		{name: "email too long", body: `{"username":"alice_1","email":"` + tooLongEmail + `","password":"password123"}`},
-		{name: "password too short", body: `{"username":"alice_1","email":"alice@example.com","password":"1234567"}`},
-		{name: "password too long", body: `{"username":"alice_1","email":"alice@example.com","password":"` + strings.Repeat("x", 129) + `"}`},
+		{name: "unknown field", body: `{"username":"alice_1","password":"password123","extra":true}`},
+		{name: "wrong password type", body: `{"username":"alice_1","password":12345678}`},
+		{name: "null values", body: `{"username":null,"password":null}`},
+		{name: "missing username", body: `{"password":"password123"}`},
+		{name: "missing password", body: `{"username":"alice_1"}`},
+		{name: "empty fields", body: `{"username":"","password":""}`},
+		{name: "username too short", body: `{"username":"ab","password":"password123"}`},
+		{name: "username too long", body: `{"username":"` + tooLongUsername + `","password":"password123"}`},
+		{name: "username illegal characters", body: `{"username":"al-ice","password":"password123"}`},
+		{name: "password too short", body: `{"username":"alice_1","password":"1234567"}`},
+		{name: "password too long", body: `{"username":"alice_1","password":"` + strings.Repeat("x", 129) + `"}`},
 	}
 
 	for _, tc := range tests {
@@ -272,11 +312,13 @@ func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 			t.Parallel()
 
 			creator := &stubUserCreator{}
-			hasher := &stubPasswordHasher{hash: testRegisterHash}
+			generator := &stubRecoveryCodeGenerator{code: testRecoveryCode}
+			passwordHasher := &stubSecretHasher{hash: testRegisterHash}
+			recoveryHasher := &stubSecretHasher{hash: testRecoveryHash}
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
 
 			request := httptest.NewRequest(http.MethodPost, registerPath, strings.NewReader(tc.body))
 			request.Header.Set("Content-Type", "application/json")
@@ -301,8 +343,16 @@ func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 				t.Errorf("response body = %v, want {\"error\":\"invalid request\"}", payload)
 			}
 
-			if len(hasher.calls) != 0 {
-				t.Errorf("hasher calls = %q, want none", hasher.calls)
+			if generator.calls != 0 {
+				t.Errorf("generator calls = %d, want none", generator.calls)
+			}
+
+			if len(passwordHasher.calls) != 0 {
+				t.Errorf("password hasher calls = %q, want none", passwordHasher.calls)
+			}
+
+			if len(recoveryHasher.calls) != 0 {
+				t.Errorf("recovery code hasher calls = %q, want none", recoveryHasher.calls)
 			}
 
 			if len(creator.calls) != 0 {
@@ -310,11 +360,8 @@ func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 			}
 
 			gotLogs := logs.String()
-			for _, marker := range []string{"user registered", "password123", "alice", "example.com", testRegisterPassMarker} {
-				if strings.Contains(gotLogs, marker) {
-					t.Errorf("logs leak %q: %s", marker, gotLogs)
-				}
-			}
+			assertNoSecretLeaks(t, gotLogs, "user registered", "password123", "alice",
+				testRegisterPassMarker, testRecoveryCode, testRecoveryHash)
 		})
 	}
 }
@@ -355,7 +402,7 @@ func TestRegisterRouteMethodAndNotFound(t *testing.T) {
 	})
 }
 
-const testRegisterValidBody = `{"username":"alice_1","email":"alice@example.com","password":"` + testRegisterPassword + `"}`
+const testRegisterValidBody = `{"username":"alice_1","password":"` + testRegisterPassword + `"}`
 
 func newRegisterRequest(body, contentType string) *http.Request {
 	request := httptest.NewRequest(http.MethodPost, registerPath, strings.NewReader(body))
@@ -373,7 +420,7 @@ func TestRegisterHandlerContentType(t *testing.T) {
 	created := user.User{
 		ID:        uuid.MustParse("6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60"),
 		Username:  "alice_1",
-		Email:     "alice@example.com",
+		City:      testRegisterCity,
 		CreatedAt: time.Date(2026, 12, 26, 15, 4, 5, 123456789, time.UTC),
 	}
 
@@ -393,11 +440,13 @@ func TestRegisterHandlerContentType(t *testing.T) {
 			t.Parallel()
 
 			creator := &stubUserCreator{created: created}
-			hasher := &stubPasswordHasher{hash: testRegisterHash}
+			generator := &stubRecoveryCodeGenerator{code: testRecoveryCode}
+			passwordHasher := &stubSecretHasher{hash: testRegisterHash}
+			recoveryHasher := &stubSecretHasher{hash: testRecoveryHash}
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, tc.contentType))
@@ -423,15 +472,23 @@ func TestRegisterHandlerContentType(t *testing.T) {
 				t.Errorf("response body = %v, want {\"error\":\"unsupported media type\"}", payload)
 			}
 
-			if len(hasher.calls) != 0 {
-				t.Errorf("hasher calls = %q, want none", hasher.calls)
+			if generator.calls != 0 {
+				t.Errorf("generator calls = %d, want none", generator.calls)
+			}
+
+			if len(passwordHasher.calls) != 0 {
+				t.Errorf("password hasher calls = %q, want none", passwordHasher.calls)
+			}
+
+			if len(recoveryHasher.calls) != 0 {
+				t.Errorf("recovery code hasher calls = %q, want none", recoveryHasher.calls)
 			}
 
 			if len(creator.calls) != 0 {
 				t.Errorf("creator calls = %d, want none", len(creator.calls))
 			}
 
-			assertNoSecretLeaks(t, logs.String(), "user registered", testRegisterPassMarker, testRegisterHashMarker)
+			assertNoSecretLeaks(t, logs.String(), "user registered", testRegisterPassMarker, testRegisterHashMarker, testRecoveryCode, testRecoveryHash)
 		})
 	}
 }
@@ -439,17 +496,19 @@ func TestRegisterHandlerContentType(t *testing.T) {
 func TestRegisterHandlerBodyTooLarge(t *testing.T) {
 	t.Parallel()
 
-	bigBody := `{"username":"` + strings.Repeat("a", 20*1024) + `","email":"alice@example.com","password":"` + testRegisterPassword + `"}`
+	bigBody := `{"username":"` + strings.Repeat("a", 20*1024) + `","password":"` + testRegisterPassword + `"}`
 	if len(bigBody) <= 16<<10 {
 		t.Fatalf("test fixture body length = %d, want > %d", len(bigBody), 16<<10)
 	}
 
 	creator := &stubUserCreator{}
-	hasher := &stubPasswordHasher{hash: testRegisterHash}
+	generator := &stubRecoveryCodeGenerator{code: testRecoveryCode}
+	passwordHasher := &stubSecretHasher{hash: testRegisterHash}
+	recoveryHasher := &stubSecretHasher{hash: testRecoveryHash}
 
 	var logs bytes.Buffer
 
-	handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
+	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newRegisterRequest(bigBody, "application/json"))
@@ -471,16 +530,24 @@ func TestRegisterHandlerBodyTooLarge(t *testing.T) {
 		t.Errorf("response body = %v, want {\"error\":\"request body too large\"}", payload)
 	}
 
-	if len(hasher.calls) != 0 {
-		t.Errorf("hasher calls = %q, want none", hasher.calls)
+	if generator.calls != 0 {
+		t.Errorf("generator calls = %d, want none", generator.calls)
+	}
+
+	if len(passwordHasher.calls) != 0 {
+		t.Errorf("password hasher calls = %q, want none", passwordHasher.calls)
+	}
+
+	if len(recoveryHasher.calls) != 0 {
+		t.Errorf("recovery code hasher calls = %q, want none", recoveryHasher.calls)
 	}
 
 	if len(creator.calls) != 0 {
 		t.Errorf("creator calls = %d, want none", len(creator.calls))
 	}
 
-	assertNoSecretLeaks(t, response.Body.String(), testRegisterPassMarker, testRegisterHashMarker, "alice", "aaaa")
-	assertNoSecretLeaks(t, logs.String(), "user registered", testRegisterPassMarker, testRegisterHashMarker, "alice", "aaaa")
+	assertNoSecretLeaks(t, response.Body.String(), testRegisterPassMarker, testRegisterHashMarker, testRecoveryCode, testRecoveryHashMarker, "alice", "aaaa")
+	assertNoSecretLeaks(t, logs.String(), "user registered", testRegisterPassMarker, testRegisterHashMarker, testRecoveryCode, testRecoveryHashMarker, "alice", "aaaa")
 }
 
 func TestRegisterHandlerTrailingJSON(t *testing.T) {
@@ -489,7 +556,7 @@ func TestRegisterHandlerTrailingJSON(t *testing.T) {
 	created := user.User{
 		ID:        uuid.MustParse("6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60"),
 		Username:  "alice_1",
-		Email:     "alice@example.com",
+		City:      testRegisterCity,
 		CreatedAt: time.Date(2026, 12, 26, 15, 4, 5, 123456789, time.UTC),
 	}
 
@@ -509,11 +576,13 @@ func TestRegisterHandlerTrailingJSON(t *testing.T) {
 			t.Parallel()
 
 			creator := &stubUserCreator{created: created}
-			hasher := &stubPasswordHasher{hash: testRegisterHash}
+			generator := &stubRecoveryCodeGenerator{code: testRecoveryCode}
+			passwordHasher := &stubSecretHasher{hash: testRegisterHash}
+			recoveryHasher := &stubSecretHasher{hash: testRecoveryHash}
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newRegisterRequest(tc.body, "application/json"))
@@ -539,15 +608,23 @@ func TestRegisterHandlerTrailingJSON(t *testing.T) {
 				t.Errorf("response body = %v, want {\"error\":\"invalid request\"}", payload)
 			}
 
-			if len(hasher.calls) != 0 {
-				t.Errorf("hasher calls = %q, want none", hasher.calls)
+			if generator.calls != 0 {
+				t.Errorf("generator calls = %d, want none", generator.calls)
+			}
+
+			if len(passwordHasher.calls) != 0 {
+				t.Errorf("password hasher calls = %q, want none", passwordHasher.calls)
+			}
+
+			if len(recoveryHasher.calls) != 0 {
+				t.Errorf("recovery code hasher calls = %q, want none", recoveryHasher.calls)
 			}
 
 			if len(creator.calls) != 0 {
 				t.Errorf("creator calls = %d, want none", len(creator.calls))
 			}
 
-			assertNoSecretLeaks(t, logs.String(), "user registered", testRegisterPassMarker, testRegisterHashMarker)
+			assertNoSecretLeaks(t, logs.String(), "user registered", testRegisterPassMarker, testRegisterHashMarker, testRecoveryCode, testRecoveryHash)
 		})
 	}
 }
@@ -555,78 +632,27 @@ func TestRegisterHandlerTrailingJSON(t *testing.T) {
 func TestRegisterHandlerConflict(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name           string
-		constraintName string
-	}{
-		{name: "duplicate email", constraintName: "users_email_lower_key"},
-		{name: "duplicate username", constraintName: "users_username_lower_key"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			creator := &stubUserCreator{err: fmt.Errorf("insert user: %w", &pgconn.PgError{
-				Code:           "23505",
-				ConstraintName: tc.constraintName,
-			})}
-			hasher := &stubPasswordHasher{hash: testRegisterHash}
-
-			var logs bytes.Buffer
-
-			handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
-			response := httptest.NewRecorder()
-
-			handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, "application/json"))
-
-			if response.Code != http.StatusConflict {
-				t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusConflict, response.Body.String())
-			}
-
-			if got := response.Header().Get("Content-Type"); got != "application/json" {
-				t.Errorf("Content-Type = %q, want application/json", got)
-			}
-
-			var payload map[string]any
-			if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
-				t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
-			}
-
-			if len(payload) != 1 || payload["error"] != "username or email already exists" {
-				t.Errorf("response body = %v, want {\"error\":\"username or email already exists\"}", payload)
-			}
-
-			assertNoSecretLeaks(t, response.Body.String(), tc.constraintName, "23505", "insert user", testRegisterPassMarker, testRegisterHashMarker)
-
-			if len(hasher.calls) != 1 {
-				t.Errorf("hasher calls = %d, want 1", len(hasher.calls))
-			}
-
-			if len(creator.calls) != 1 {
-				t.Errorf("creator calls = %d, want 1", len(creator.calls))
-			}
-
-			assertNoSecretLeaks(t, logs.String(), "user registered", tc.constraintName, testRegisterPassMarker, testRegisterHashMarker)
-		})
-	}
-}
-
-func TestRegisterHandlerCreatorValidationError(t *testing.T) {
-	t.Parallel()
-
-	creator := &stubUserCreator{err: fmt.Errorf("insert user: %w", user.ErrInvalidUsername)}
-	hasher := &stubPasswordHasher{hash: testRegisterHash}
+	creator := &stubUserCreator{err: fmt.Errorf("insert user: %w", &pgconn.PgError{
+		Code:           "23505",
+		ConstraintName: "users_username_lower_key",
+	})}
+	generator := &stubRecoveryCodeGenerator{code: testRecoveryCode}
+	passwordHasher := &stubSecretHasher{hash: testRegisterHash}
+	recoveryHasher := &stubSecretHasher{hash: testRecoveryHash}
 
 	var logs bytes.Buffer
 
-	handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
+	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, "application/json"))
 
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusBadRequest, response.Body.String())
+	if response.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusConflict, response.Body.String())
+	}
+
+	if got := response.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
 	}
 
 	var payload map[string]any
@@ -634,40 +660,131 @@ func TestRegisterHandlerCreatorValidationError(t *testing.T) {
 		t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
 	}
 
-	if len(payload) != 1 || payload["error"] != "invalid request" {
-		t.Errorf("response body = %v, want {\"error\":\"invalid request\"}", payload)
+	if len(payload) != 1 || payload["error"] != "username already exists" {
+		t.Errorf("response body = %v, want {\"error\":\"username already exists\"}", payload)
+	}
+
+	assertNoSecretLeaks(t, response.Body.String(), "users_username_lower_key", "23505", "insert user",
+		testRegisterPassMarker, testRegisterHashMarker, testRegisterHash, testRecoveryCode, testRecoveryHashMarker, testRecoveryHash)
+
+	if generator.calls != 1 {
+		t.Errorf("generator calls = %d, want 1", generator.calls)
+	}
+
+	if len(passwordHasher.calls) != 1 {
+		t.Errorf("password hasher calls = %d, want 1", len(passwordHasher.calls))
+	}
+
+	if len(recoveryHasher.calls) != 1 {
+		t.Errorf("recovery code hasher calls = %d, want 1", len(recoveryHasher.calls))
 	}
 
 	if len(creator.calls) != 1 {
 		t.Errorf("creator calls = %d, want 1", len(creator.calls))
 	}
 
-	assertNoSecretLeaks(t, logs.String(), "user registered", testRegisterPassMarker, testRegisterHashMarker)
+	assertNoSecretLeaks(t, logs.String(), "user registered", "users_username_lower_key", "23505", "insert user",
+		testRegisterPassMarker, testRegisterHashMarker, testRegisterHash, testRecoveryCode, testRecoveryCodeMarker, testRecoveryHashMarker, testRecoveryHash)
+}
+
+func TestRegisterHandlerCreatorValidationError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		wantErr error
+	}{
+		{name: "invalid username", wantErr: user.ErrInvalidUsername},
+		{name: "invalid password hash", wantErr: user.ErrInvalidPasswordHash},
+		{name: "invalid recovery code hash", wantErr: user.ErrInvalidRecoveryCodeHash},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			creator := &stubUserCreator{err: fmt.Errorf("insert user: %w", tc.wantErr)}
+			generator := &stubRecoveryCodeGenerator{code: testRecoveryCode}
+			passwordHasher := &stubSecretHasher{hash: testRegisterHash}
+			recoveryHasher := &stubSecretHasher{hash: testRecoveryHash}
+
+			var logs bytes.Buffer
+
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+			response := httptest.NewRecorder()
+
+			handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, "application/json"))
+
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusBadRequest, response.Body.String())
+			}
+
+			var payload map[string]any
+			if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
+			}
+
+			if len(payload) != 1 || payload["error"] != "invalid request" {
+				t.Errorf("response body = %v, want {\"error\":\"invalid request\"}", payload)
+			}
+
+			if len(creator.calls) != 1 {
+				t.Errorf("creator calls = %d, want 1", len(creator.calls))
+			}
+
+			assertNoSecretLeaks(t, logs.String(), "user registered",
+				testRegisterPassMarker, testRegisterHashMarker, testRegisterHash, testRecoveryCode, testRecoveryHashMarker, testRecoveryHash)
+		})
+	}
 }
 
 func TestRegisterHandlerInternalErrors(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name             string
-		hasherErr        error
-		creatorErr       error
-		wantCreatorCalls int
+		name                   string
+		generatorErr           error
+		recoveryHasherErr      error
+		passwordHasherErr      error
+		creatorErr             error
+		wantRecoveryHasherCall int
+		wantPasswordHasherCall int
+		wantCreatorCalls       int
 	}{
 		{
-			name:             "hasher failure",
-			hasherErr:        errors.New("hash password marker"),
-			wantCreatorCalls: 0,
+			name:                   "generator failure",
+			generatorErr:           errors.New("generate recovery code marker"),
+			wantRecoveryHasherCall: 0,
+			wantPasswordHasherCall: 0,
+			wantCreatorCalls:       0,
 		},
 		{
-			name:             "creator failure",
-			creatorErr:       errors.New("insert user: connection marker"),
-			wantCreatorCalls: 1,
+			name:                   "recovery code hasher failure",
+			recoveryHasherErr:      errors.New("hash recovery code marker"),
+			wantRecoveryHasherCall: 1,
+			wantPasswordHasherCall: 0,
+			wantCreatorCalls:       0,
 		},
 		{
-			name:             "creator context deadline",
-			creatorErr:       fmt.Errorf("insert user: %w", context.DeadlineExceeded),
-			wantCreatorCalls: 1,
+			name:                   "password hasher failure",
+			passwordHasherErr:      errors.New("hash password marker"),
+			wantRecoveryHasherCall: 1,
+			wantPasswordHasherCall: 1,
+			wantCreatorCalls:       0,
+		},
+		{
+			name:                   "creator failure",
+			creatorErr:             errors.New("insert user: connection marker"),
+			wantRecoveryHasherCall: 1,
+			wantPasswordHasherCall: 1,
+			wantCreatorCalls:       1,
+		},
+		{
+			name:                   "creator context deadline",
+			creatorErr:             fmt.Errorf("insert user: %w", context.DeadlineExceeded),
+			wantRecoveryHasherCall: 1,
+			wantPasswordHasherCall: 1,
+			wantCreatorCalls:       1,
 		},
 	}
 
@@ -676,11 +793,13 @@ func TestRegisterHandlerInternalErrors(t *testing.T) {
 			t.Parallel()
 
 			creator := &stubUserCreator{err: tc.creatorErr}
-			hasher := &stubPasswordHasher{hash: testRegisterHash, err: tc.hasherErr}
+			generator := &stubRecoveryCodeGenerator{code: testRecoveryCode, err: tc.generatorErr}
+			passwordHasher := &stubSecretHasher{hash: testRegisterHash, err: tc.passwordHasherErr}
+			recoveryHasher := &stubSecretHasher{hash: testRecoveryHash, err: tc.recoveryHasherErr}
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, hasher.hashPassword, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, "application/json"))
@@ -703,7 +822,17 @@ func TestRegisterHandlerInternalErrors(t *testing.T) {
 			}
 
 			assertNoSecretLeaks(t, response.Body.String(),
-				"marker", "closed pool", "127.0.0.1", "postgres", testRegisterPassMarker, testRegisterHashMarker, testRegisterHash)
+				"marker", "closed pool", "127.0.0.1", "postgres",
+				testRegisterPassMarker, testRegisterHashMarker, testRegisterHash,
+				testRecoveryCode, testRecoveryHashMarker, testRecoveryHash)
+
+			if len(recoveryHasher.calls) != tc.wantRecoveryHasherCall {
+				t.Errorf("recovery code hasher calls = %d, want %d", len(recoveryHasher.calls), tc.wantRecoveryHasherCall)
+			}
+
+			if len(passwordHasher.calls) != tc.wantPasswordHasherCall {
+				t.Errorf("password hasher calls = %d, want %d", len(passwordHasher.calls), tc.wantPasswordHasherCall)
+			}
 
 			if len(creator.calls) != tc.wantCreatorCalls {
 				t.Errorf("creator calls = %d, want %d", len(creator.calls), tc.wantCreatorCalls)
@@ -724,7 +853,13 @@ func TestRegisterHandlerInternalErrors(t *testing.T) {
 				t.Errorf("error log level = %v, want ERROR", failed[0]["level"])
 			}
 
-			wantErr := tc.hasherErr
+			wantErr := tc.generatorErr
+			if wantErr == nil {
+				wantErr = tc.recoveryHasherErr
+			}
+			if wantErr == nil {
+				wantErr = tc.passwordHasherErr
+			}
 			if wantErr == nil {
 				wantErr = tc.creatorErr
 			}
@@ -734,7 +869,9 @@ func TestRegisterHandlerInternalErrors(t *testing.T) {
 			}
 
 			assertNoSecretLeaks(t, logs.String(),
-				testRegisterPassMarker, testRegisterHashMarker, testRegisterHash, "alice", "example.com")
+				testRegisterPassMarker, testRegisterHashMarker, testRegisterHash,
+				testRecoveryCode, testRecoveryCodeMarker, testRecoveryHashMarker, testRecoveryHash,
+				"alice", "password_hash", "recovery_code_hash")
 		})
 	}
 }
