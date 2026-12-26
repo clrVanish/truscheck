@@ -40,12 +40,16 @@ func HashPassword(password string) (string, error) {
 		return "", err
 	}
 
+	return hashSecret(password, "password")
+}
+
+func hashSecret(secret, label string) (string, error) {
 	salt := make([]byte, argon2SaltLength)
 	if _, err := rand.Read(salt); err != nil {
-		return "", fmt.Errorf("generate password salt: %w", err)
+		return "", fmt.Errorf("generate %s salt: %w", label, err)
 	}
 
-	key := argon2.IDKey([]byte(password), salt, argon2Iterations, argon2Memory, argon2Parallelism, argon2KeyLength)
+	key := argon2.IDKey([]byte(secret), salt, argon2Iterations, argon2Memory, argon2Parallelism, argon2KeyLength)
 
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
 		argon2.Version,
