@@ -2,9 +2,13 @@ package main
 
 import (
 	"io"
+	"log/slog"
 	"net/http"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"truscheck/internal/auth"
+	"truscheck/internal/user"
 )
 
 const healthPath = "/health"
@@ -15,10 +19,11 @@ func HealthHandler(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, "ok")
 }
 
-func newHandler(pool *pgxpool.Pool) http.Handler {
+func newHandler(pool *pgxpool.Pool, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET "+healthPath, HealthHandler)
+	mux.Handle("POST "+registerPath, newRegisterHandler(user.NewRepository(pool), auth.HashPassword, logger))
 
 	return mux
 }
