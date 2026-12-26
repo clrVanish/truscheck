@@ -50,7 +50,7 @@ func run(
 		"name", cfg.DB.Name,
 	)
 
-	handler := newHandler(pool)
+	handler := newHandler(pool, logger)
 
 	listener, err := listen("tcp", cfg.Addr)
 	if err != nil {
