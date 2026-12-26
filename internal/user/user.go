@@ -3,7 +3,6 @@ package user
 import (
 	"errors"
 	"fmt"
-	"net/mail"
 	"strings"
 	"time"
 
@@ -13,28 +12,28 @@ import (
 const (
 	usernameMinLength = 3
 	usernameMaxLength = 32
-	emailMaxLength    = 254
 )
 
 var (
-	ErrInvalidUsername     = errors.New("invalid username")
-	ErrInvalidEmail        = errors.New("invalid email")
-	ErrInvalidPasswordHash = errors.New("invalid password hash")
-	ErrNotFound            = errors.New("user not found")
+	ErrInvalidUsername         = errors.New("invalid username")
+	ErrInvalidPasswordHash     = errors.New("invalid password hash")
+	ErrInvalidRecoveryCodeHash = errors.New("invalid recovery code hash")
+	ErrNotFound                = errors.New("user not found")
 )
 
 type User struct {
-	ID           uuid.UUID
-	Username     string
-	Email        string
-	PasswordHash string `json:"-"`
-	CreatedAt    time.Time
+	ID               uuid.UUID
+	Username         string
+	City             string
+	PasswordHash     string `json:"-"`
+	RecoveryCodeHash string `json:"-"`
+	CreatedAt        time.Time
 }
 
 type CreateUserParams struct {
-	Username     string
-	Email        string
-	PasswordHash string
+	Username         string
+	PasswordHash     string
+	RecoveryCodeHash string
 }
 
 func NormalizeUsername(username string) (string, error) {
@@ -56,45 +55,17 @@ func NormalizeUsername(username string) (string, error) {
 	return normalized, nil
 }
 
-func NormalizeEmail(email string) (string, error) {
-	normalized := strings.ToLower(strings.TrimSpace(email))
-
-	if normalized == "" {
-		return "", fmt.Errorf("%w: must not be empty", ErrInvalidEmail)
-	}
-
-	if len(normalized) > emailMaxLength {
-		return "", fmt.Errorf("%w: must be at most %d bytes", ErrInvalidEmail, emailMaxLength)
-	}
-
-	for i := 0; i < len(normalized); i++ {
-		c := normalized[i]
-		if c >= 0x80 {
-			return "", fmt.Errorf("%w: only ASCII characters are allowed", ErrInvalidEmail)
-		}
-		if c < 0x20 || c == 0x7f {
-			return "", fmt.Errorf("%w: control characters are not allowed", ErrInvalidEmail)
-		}
-		if c == ' ' || c == '"' || c == '[' || c == ']' || c == '\\' {
-			return "", fmt.Errorf("%w: invalid character %q", ErrInvalidEmail, c)
-		}
-	}
-
-	addr, err := mail.ParseAddress(normalized)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrInvalidEmail, err)
-	}
-
-	if addr.Address != normalized {
-		return "", fmt.Errorf("%w: must be a bare email address", ErrInvalidEmail)
-	}
-
-	return normalized, nil
-}
-
 func validatePasswordHash(hash string) error {
 	if strings.TrimSpace(hash) == "" {
 		return fmt.Errorf("%w: must not be empty", ErrInvalidPasswordHash)
+	}
+
+	return nil
+}
+
+func validateRecoveryCodeHash(hash string) error {
+	if strings.TrimSpace(hash) == "" {
+		return fmt.Errorf("%w: must not be empty", ErrInvalidRecoveryCodeHash)
 	}
 
 	return nil
