@@ -95,7 +95,7 @@ Data is stored in a Docker volume and survives container removal.
 
 ## Database migrations
 
-Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/`. The first one, `00001_create_users.sql`, creates the `users` table. They run only via these explicit commands, never at startup or from HTTP requests:
+Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/`. `00001_create_users.sql` creates the `users` table; `00002_users_city_recovery_code.sql` removes the `email` column, adds `city` (default `'Другой'`) and `recovery_code_hash`, and is irreversible for existing users: applying it deletes all existing rows. Rolling `00002` back restores the `email` column and its unique index, but deleted users and their email values cannot be restored. Migrations run only via these explicit commands, never at startup or from HTTP requests:
 
 ```powershell
 make migrate-up        # apply pending migrations
@@ -148,45 +148,52 @@ Unsupported HTTP methods return `405 Method Not Allowed`.
 POST /api/v1/auth/register
 Content-Type: application/json
 
-{"username":"alice_01","email":"alice@example.com","password":"correct horse battery staple"}
+{"username":"alice_01","password":"correct horse battery staple"}
 ```
 
 Request rules:
 
 - `Content-Type: application/json` is required; media type parameters such as `charset=utf-8` are accepted. A missing or different value returns `415 Unsupported Media Type` with `{"error":"unsupported media type"}`.
 - The request body is limited to 16 KiB; a larger body returns `413 Request Entity Too Large` with `{"error":"request body too large"}`.
-- The body must be one JSON object with exactly the string fields `username`, `email` and `password`. Malformed, unknown-field, trailing or wrong-type JSON and missing or empty values return `400 Bad Request` with `{"error":"invalid request"}`.
+- The body must be one JSON object with exactly the string fields `username` and `password`. Malformed, unknown-field, trailing or wrong-type JSON and missing or empty values return `400 Bad Request` with `{"error":"invalid request"}`.
 - Validation runs before password hashing and before any database call:
-  - `username` and `email` are normalized and validated with the same rules as the repository (see [Validation rules](#validation-rules));
+  - `username` is normalized and validated with the same rules as the repository (see [Validation rules](#validation-rules));
   - `password` is taken verbatim: 8 to 128 bytes inclusive (bytes, not runes), surrounding whitespace is not trimmed and no complexity rules are applied for MVP.
 
 Successful response (`201 Created`, `Content-Type: application/json`):
 
 ```json
-{"id":"6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60","username":"alice_01","email":"alice@example.com","created_at":"2026-12-26T15:04:05.123456789Z"}
+{"id":"6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60","username":"alice_01","city":"Другой","created_at":"2026-12-26T15:04:05.123456789Z","recovery_code":"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"}
 ```
 
-Only `id`, `username`, `email` and `created_at` (UTC, RFC3339Nano) are returned; the password and its hash are never included.
+Response fields:
+
+- `id`, `username`, `city` and `created_at` (UTC, RFC3339Nano);
+- `recovery_code`: plaintext one-time recovery code, returned only once at registration. Only the Argon2id hash of the code is stored in the database; the plaintext code is never logged.
+
+`city` is always `"Другой"` at registration. The password and both hashes are never included in the response.
 
 Registration handler errors are static JSON `{"error":"..."}` with `Content-Type: application/json`:
 
 | Case | Status | Body |
 |---|---|---|
-| Malformed, unknown-field or trailing JSON, missing fields, invalid username/email/password | `400 Bad Request` | `{"error":"invalid request"}` |
-| Username or email already registered (PostgreSQL unique violation `23505`) | `409 Conflict` | `{"error":"username or email already exists"}` |
+| Malformed, unknown-field or trailing JSON, missing fields, invalid username/password | `400 Bad Request` | `{"error":"invalid request"}` |
+| Username already registered (PostgreSQL unique violation `23505`) | `409 Conflict` | `{"error":"username already exists"}` |
 | Request body larger than 16 KiB | `413 Request Entity Too Large` | `{"error":"request body too large"}` |
 | Missing or non-JSON `Content-Type` | `415 Unsupported Media Type` | `{"error":"unsupported media type"}` |
-| Any other failure (hashing, database, timeout) | `500 Internal Server Error` | `{"error":"internal server error"}` |
+| Any other failure (code generation, hashing, database, timeout) | `500 Internal Server Error` | `{"error":"internal server error"}` |
 
-The `409` body is identical for duplicate usernames and duplicate emails and does not name the conflicting field or database constraint. The `500` body contains no database or internal error details; the cause is logged server-side only.
+The `409` body does not name the database constraint. The `500` body contains no database or internal error details; the cause is logged server-side only.
 
 `404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the registration path (for example `GET /api/v1/auth/register`, with `Allow: POST`) remain the standard `ServeMux` plain-text responses, not JSON.
 
-Logging: a successful registration logs `user registered` with `user_id` and `created_at` (UTC). Server-side failures log `user registration failed` with the error cause. Request bodies, passwords and password hashes are never logged, and client errors (`400`, `409`, `413`, `415`) are not logged with request values.
+Logging: a successful registration logs `user registered` with `user_id` and `created_at` (UTC). Server-side failures log `user registration failed` with the error cause. Request bodies, passwords, password hashes, recovery codes and recovery code hashes are never logged, and client errors (`400`, `409`, `413`, `415`) are not logged with request values.
 
-Password hashing: Argon2id via `golang.org/x/crypto/argon2` with centralized parameters in `internal/auth` (`m=65536` KiB / 64 MiB, `t=3`, `p=2`, random 16-byte salt per password, 32-byte key). The hash is stored as a PHC string `$argon2id$v=19$m=65536,t=3,p=2$<salt>$<key>` with unpadded base64 salt and key. Only the hash is stored in `users.password_hash`; the plaintext password is never stored.
+Password and recovery code hashing: Argon2id via `golang.org/x/crypto/argon2` with centralized parameters in `internal/auth` (`m=65536` KiB / 64 MiB, `t=3`, `p=2`, random 16-byte salt per value, 32-byte key). Each hash is stored as a PHC string `$argon2id$v=19$m=65536,t=3,p=2$<salt>$<key>` with unpadded base64 salt and key. Only hashes are stored in `users.password_hash` and `users.recovery_code_hash`; plaintext values are never stored.
 
 Password verification (checking a password against the stored hash) is not implemented yet.
+
+Password reset is not implemented yet.
 
 ## Users schema and model
 
@@ -194,29 +201,30 @@ Password verification (checking a password against the stored hash) is not imple
 |---|---|---|
 | `id` | `UUID` | primary key |
 | `username` | `TEXT` | `NOT NULL`, unique on `lower(username)` |
-| `email` | `TEXT` | `NOT NULL`, unique on `lower(email)` |
+| `city` | `TEXT` | `NOT NULL`, default `'Другой'` |
 | `password_hash` | `TEXT` | `NOT NULL` |
+| `recovery_code_hash` | `TEXT` | `NOT NULL` |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
 
 IDs are UUID v4 generated in Go (`github.com/google/uuid`). `created_at` is set by the database and returned in UTC.
 
-Only a password hash is stored, never a plaintext password. Registration computes the Argon2id hash in `internal/auth` (see [User registration](#user-registration)); the repository still accepts a precomputed hash, stores it verbatim and excludes it from JSON.
+Only the Argon2id hashes of the password and recovery code are stored, never their plaintext values. Registration computes both hashes in `internal/auth` (see [User registration](#user-registration)); the repository accepts precomputed hashes, stores them verbatim and excludes them from JSON (`User.RecoveryCodeHash` is tagged `json:"-"`). The model also exposes `City`.
 
 ### Validation rules
 
-Usernames and emails are case-insensitive: surrounding whitespace is trimmed and the value is lowercased before validation, storage and lookup.
+Usernames are case-insensitive: surrounding whitespace is trimmed and the value is lowercased before validation, storage and lookup.
 
 - Username: 3-32 characters from `a-z`, `0-9` and `_`.
-- Email: at most 254 bytes, ASCII only, a bare address accepted by `net/mail`. Display names, quoted local parts, domain literals, backslashes, inner spaces and control characters are rejected. Apostrophes are allowed.
 - Password hash: must not be empty or whitespace only.
+- Recovery code hash: must not be empty or whitespace only.
 
 ### Repository
 
-Package `internal/user` provides `Create`, `GetByID`, `GetByEmail` and `GetByUsername`. All of them take a `context.Context` and use parameterized queries.
+Package `internal/user` provides `Create`, `GetByID` and `GetByUsername`. All of them take a `context.Context` and use parameterized queries.
 
-- Invalid input returns `ErrInvalidUsername`, `ErrInvalidEmail` or `ErrInvalidPasswordHash` without querying the database.
+- Invalid input returns `ErrInvalidUsername`, `ErrInvalidPasswordHash` or `ErrInvalidRecoveryCodeHash` without querying the database.
 - A missing user returns an error matching both `ErrNotFound` and `pgx.ErrNoRows`.
-- Other database errors keep their cause (for example `*pgconn.PgError` with code `23505` for duplicates) and never match `ErrNotFound`.
+- Other database errors keep their cause (for example `*pgconn.PgError` with code `23505` for duplicate usernames) and never match `ErrNotFound`.
 
 User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)). Login, tokens and other user endpoints are not implemented yet.
 
@@ -276,7 +284,7 @@ go test -run TestMigrations -v .
 
 Each test uses only `TEST_DB_*`, creates and drops its own temporary database in `t.Cleanup` (even on failure), and writes migrations to a temp directory. Use a dedicated test user/database, not the development database.
 
-### User, password and registration tests
+### User, password, recovery code and registration tests
 
 Unit tests need no database:
 
@@ -285,7 +293,7 @@ go test -v ./internal/user
 go test -v ./internal/auth
 ```
 
-Registration handler tests use `httptest` with a stub repository and password hasher, so they need no database; integration tests for the endpoint are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
+`internal/auth` covers password validation/hashing and recovery code generation/hashing. Registration handler tests use `httptest` with stub dependencies (repository, recovery code generator and hashers), so they need no database; integration tests for the endpoint are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
 
 ```powershell
 go test -run TestRegister -v .
