@@ -23,7 +23,7 @@ func newHandler(pool *pgxpool.Pool, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET "+healthPath, HealthHandler)
-	mux.Handle("POST "+registerPath, newRegisterHandler(user.NewRepository(pool), auth.HashPassword, logger))
+	mux.Handle("POST "+registerPath, newRegisterHandler(user.NewRepository(pool), auth.GenerateRecoveryCode, auth.HashPassword, auth.HashRecoveryCode, logger))
 
 	return mux
 }
