@@ -14,7 +14,10 @@ import (
 	"truscheck/internal/user"
 )
 
-const createUserInjectionHash = `hash'); DROP TABLE users; --`
+const (
+	createUserInjectionHash = `hash'); DROP TABLE users; --`
+	createUserRecoveryHash  = "$argon2id$recovery-hash"
+)
 
 func TestUserRepositoryCreate(t *testing.T) {
 	cfg := requireMigrationTestConfig(t)
@@ -26,9 +29,9 @@ func TestUserRepositoryCreate(t *testing.T) {
 
 	before := time.Now().UTC()
 	created, err := repo.Create(ctx, user.CreateUserParams{
-		Username:     "  Alice_01  ",
-		Email:        "  Alice@Example.COM  ",
-		PasswordHash: createUserInjectionHash,
+		Username:         "  Alice_01  ",
+		PasswordHash:     createUserInjectionHash,
+		RecoveryCodeHash: createUserRecoveryHash,
 	})
 	after := time.Now().UTC()
 	if err != nil {
@@ -44,11 +47,14 @@ func TestUserRepositoryCreate(t *testing.T) {
 	if got, want := created.Username, "alice_01"; got != want {
 		t.Errorf("Create() Username = %q, want %q", got, want)
 	}
-	if got, want := created.Email, "alice@example.com"; got != want {
-		t.Errorf("Create() Email = %q, want %q", got, want)
+	if got, want := created.City, "Другой"; got != want {
+		t.Errorf("Create() City = %q, want %q", got, want)
 	}
 	if got := created.PasswordHash; got != createUserInjectionHash {
 		t.Errorf("Create() PasswordHash = %q, want verbatim %q", got, createUserInjectionHash)
+	}
+	if got := created.RecoveryCodeHash; got != createUserRecoveryHash {
+		t.Errorf("Create() RecoveryCodeHash = %q, want verbatim %q", got, createUserRecoveryHash)
 	}
 	if loc := created.CreatedAt.Location(); loc != time.UTC {
 		t.Errorf("Create() CreatedAt.Location() = %v, want time.UTC", loc)
@@ -58,17 +64,18 @@ func TestUserRepositoryCreate(t *testing.T) {
 	}
 
 	var (
-		persistedID        string
-		persistedUsername  string
-		persistedEmail     string
-		persistedHash      string
-		persistedCreatedAt time.Time
+		persistedID           string
+		persistedUsername     string
+		persistedCity         string
+		persistedHash         string
+		persistedRecoveryHash string
+		persistedCreatedAt    time.Time
 	)
 	err = db.QueryRowContext(ctx, `
-		SELECT id::text, username, email, password_hash, created_at
+		SELECT id::text, username, city, password_hash, recovery_code_hash, created_at
 		FROM users
 		WHERE id = $1::uuid
-	`, created.ID.String()).Scan(&persistedID, &persistedUsername, &persistedEmail, &persistedHash, &persistedCreatedAt)
+	`, created.ID.String()).Scan(&persistedID, &persistedUsername, &persistedCity, &persistedHash, &persistedRecoveryHash, &persistedCreatedAt)
 	if err != nil {
 		t.Fatalf("query persisted user: %v", err)
 	}
@@ -78,11 +85,14 @@ func TestUserRepositoryCreate(t *testing.T) {
 	if persistedUsername != created.Username {
 		t.Errorf("persisted username = %q, want %q", persistedUsername, created.Username)
 	}
-	if persistedEmail != created.Email {
-		t.Errorf("persisted email = %q, want %q", persistedEmail, created.Email)
+	if persistedCity != created.City {
+		t.Errorf("persisted city = %q, want %q", persistedCity, created.City)
 	}
 	if persistedHash != created.PasswordHash {
 		t.Errorf("persisted password_hash = %q, want %q", persistedHash, created.PasswordHash)
+	}
+	if persistedRecoveryHash != created.RecoveryCodeHash {
+		t.Errorf("persisted recovery_code_hash = %q, want %q", persistedRecoveryHash, created.RecoveryCodeHash)
 	}
 	if !persistedCreatedAt.Equal(created.CreatedAt) {
 		t.Errorf("persisted created_at = %v, want %v", persistedCreatedAt, created.CreatedAt)
@@ -108,23 +118,28 @@ func TestUserRepositoryCreateRejectsInvalidInput(t *testing.T) {
 	}{
 		{
 			name:    "invalid username",
-			params:  user.CreateUserParams{Username: "ab", Email: "alice@example.com", PasswordHash: "hash"},
+			params:  user.CreateUserParams{Username: "ab", PasswordHash: "hash", RecoveryCodeHash: "recovery-hash"},
 			wantErr: user.ErrInvalidUsername,
 		},
 		{
-			name:    "invalid email",
-			params:  user.CreateUserParams{Username: "alice", Email: "not-an-email", PasswordHash: "hash"},
-			wantErr: user.ErrInvalidEmail,
-		},
-		{
 			name:    "empty password hash",
-			params:  user.CreateUserParams{Username: "alice", Email: "alice@example.com", PasswordHash: ""},
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: "", RecoveryCodeHash: "recovery-hash"},
 			wantErr: user.ErrInvalidPasswordHash,
 		},
 		{
 			name:    "whitespace password hash",
-			params:  user.CreateUserParams{Username: "alice", Email: "alice@example.com", PasswordHash: " \t\n"},
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: " \t\n", RecoveryCodeHash: "recovery-hash"},
 			wantErr: user.ErrInvalidPasswordHash,
+		},
+		{
+			name:    "empty recovery code hash",
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: "hash", RecoveryCodeHash: ""},
+			wantErr: user.ErrInvalidRecoveryCodeHash,
+		},
+		{
+			name:    "whitespace recovery code hash",
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: "hash", RecoveryCodeHash: " \t\n"},
+			wantErr: user.ErrInvalidRecoveryCodeHash,
 		},
 	}
 
@@ -156,23 +171,28 @@ func TestUserRepositoryCreateValidation(t *testing.T) {
 	}{
 		{
 			name:    "invalid username",
-			params:  user.CreateUserParams{Username: "ab", Email: "alice@example.com", PasswordHash: "hash"},
+			params:  user.CreateUserParams{Username: "ab", PasswordHash: "hash", RecoveryCodeHash: "recovery-hash"},
 			wantErr: user.ErrInvalidUsername,
 		},
 		{
-			name:    "invalid email",
-			params:  user.CreateUserParams{Username: "alice", Email: "not-an-email", PasswordHash: "hash"},
-			wantErr: user.ErrInvalidEmail,
-		},
-		{
 			name:    "empty password hash",
-			params:  user.CreateUserParams{Username: "alice", Email: "alice@example.com", PasswordHash: ""},
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: "", RecoveryCodeHash: "recovery-hash"},
 			wantErr: user.ErrInvalidPasswordHash,
 		},
 		{
 			name:    "whitespace password hash",
-			params:  user.CreateUserParams{Username: "alice", Email: "alice@example.com", PasswordHash: " \t\n"},
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: " \t\n", RecoveryCodeHash: "recovery-hash"},
 			wantErr: user.ErrInvalidPasswordHash,
+		},
+		{
+			name:    "empty recovery code hash",
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: "hash", RecoveryCodeHash: ""},
+			wantErr: user.ErrInvalidRecoveryCodeHash,
+		},
+		{
+			name:    "whitespace recovery code hash",
+			params:  user.CreateUserParams{Username: "alice", PasswordHash: "hash", RecoveryCodeHash: " \t\n"},
+			wantErr: user.ErrInvalidRecoveryCodeHash,
 		},
 	}
 
@@ -204,9 +224,9 @@ func TestUserRepositoryCreateCanceledContext(t *testing.T) {
 	cancel()
 
 	_, err := repo.Create(canceledCtx, user.CreateUserParams{
-		Username:     "alice",
-		Email:        "alice@example.com",
-		PasswordHash: "hash",
+		Username:         "alice",
+		PasswordHash:     "hash",
+		RecoveryCodeHash: "recovery-hash",
 	})
 	if err == nil {
 		t.Fatal("Create() error = nil, want error for canceled context")
@@ -231,9 +251,9 @@ func TestUserRepositoryCreateDuplicate(t *testing.T) {
 	repo := user.NewRepository(pool)
 
 	if _, err := repo.Create(ctx, user.CreateUserParams{
-		Username:     "alice",
-		Email:        "alice@example.com",
-		PasswordHash: "hash-1",
+		Username:         "alice",
+		PasswordHash:     "hash-1",
+		RecoveryCodeHash: "recovery-hash-1",
 	}); err != nil {
 		t.Fatalf("Create() base user error = %v", err)
 	}
@@ -244,13 +264,8 @@ func TestUserRepositoryCreateDuplicate(t *testing.T) {
 		wantConstraint string
 	}{
 		{
-			name:           "duplicate email different case",
-			params:         user.CreateUserParams{Username: "bob", Email: "ALICE@Example.com", PasswordHash: "hash-2"},
-			wantConstraint: "users_email_lower_key",
-		},
-		{
 			name:           "duplicate username different case",
-			params:         user.CreateUserParams{Username: "ALICE", Email: "bob@example.com", PasswordHash: "hash-3"},
+			params:         user.CreateUserParams{Username: "ALICE", PasswordHash: "hash-2", RecoveryCodeHash: "recovery-hash-2"},
 			wantConstraint: "users_username_lower_key",
 		},
 	}
