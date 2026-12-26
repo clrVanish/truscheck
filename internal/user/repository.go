@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const userColumns = "id, username, email, password_hash, created_at"
+const userColumns = "id, username, city, password_hash, recovery_code_hash, created_at"
 
 type Repository struct {
 	pool *pgxpool.Pool
@@ -26,21 +26,20 @@ func (r *Repository) Create(ctx context.Context, params CreateUserParams) (User,
 	if err != nil {
 		return User{}, err
 	}
-	normEmail, err := NormalizeEmail(params.Email)
-	if err != nil {
+	if err := validatePasswordHash(params.PasswordHash); err != nil {
 		return User{}, err
 	}
-	if err := validatePasswordHash(params.PasswordHash); err != nil {
+	if err := validateRecoveryCodeHash(params.RecoveryCodeHash); err != nil {
 		return User{}, err
 	}
 
 	pgID := pgtype.UUID{Bytes: uuid.New(), Valid: true}
 
 	created, err := scanUser(r.pool.QueryRow(ctx, `
-		INSERT INTO users (id, username, email, password_hash)
+		INSERT INTO users (id, username, password_hash, recovery_code_hash)
 		VALUES ($1, $2, $3, $4)
 		RETURNING `+userColumns,
-		pgID, normUsername, normEmail, params.PasswordHash))
+		pgID, normUsername, params.PasswordHash, params.RecoveryCodeHash))
 	if err != nil {
 		return User{}, fmt.Errorf("insert user: %w", err)
 	}
@@ -52,17 +51,6 @@ func (r *Repository) GetByID(ctx context.Context, id uuid.UUID) (User, error) {
 	return r.getOne(ctx, "get user by id",
 		"SELECT "+userColumns+" FROM users WHERE id = $1",
 		pgtype.UUID{Bytes: id, Valid: true})
-}
-
-func (r *Repository) GetByEmail(ctx context.Context, email string) (User, error) {
-	normEmail, err := NormalizeEmail(email)
-	if err != nil {
-		return User{}, err
-	}
-
-	return r.getOne(ctx, "get user by email",
-		"SELECT "+userColumns+" FROM users WHERE lower(email) = $1",
-		normEmail)
 }
 
 func (r *Repository) GetByUsername(ctx context.Context, username string) (User, error) {
@@ -94,7 +82,7 @@ func scanUser(row pgx.Row) (User, error) {
 		pgID pgtype.UUID
 	)
 
-	if err := row.Scan(&pgID, &u.Username, &u.Email, &u.PasswordHash, &u.CreatedAt); err != nil {
+	if err := row.Scan(&pgID, &u.Username, &u.City, &u.PasswordHash, &u.RecoveryCodeHash, &u.CreatedAt); err != nil {
 		return User{}, err
 	}
 
