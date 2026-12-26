@@ -37,7 +37,7 @@ type CreateUserParams struct {
 	PasswordHash string
 }
 
-func normalizeUsername(username string) (string, error) {
+func NormalizeUsername(username string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(username))
 
 	if len(normalized) < usernameMinLength || len(normalized) > usernameMaxLength {
@@ -56,7 +56,7 @@ func normalizeUsername(username string) (string, error) {
 	return normalized, nil
 }
 
-func normalizeEmail(email string) (string, error) {
+func NormalizeEmail(email string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(email))
 
 	if normalized == "" {
