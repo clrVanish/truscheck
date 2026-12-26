@@ -12,6 +12,11 @@ import (
 
 const usersMigrationPath = "internal/db/migrations"
 
+type usersColumnExpectation struct {
+	dataType        string
+	defaultContains string
+}
+
 func TestUsersMigrationUpSchemaAndUniqueness(t *testing.T) {
 	cfg := requireMigrationTestConfig(t)
 	t.Parallel()
@@ -25,29 +30,34 @@ func TestUsersMigrationUpSchemaAndUniqueness(t *testing.T) {
 		t.Fatalf("Up() error = %v", err)
 	}
 
-	version1Applied := false
+	appliedVersions := make(map[int64]bool, len(results))
 	for _, result := range results {
-		if result.Source.Version == 1 {
-			version1Applied = true
+		appliedVersions[result.Source.Version] = true
+	}
+	for _, wantVersion := range []int64{1, 2} {
+		if !appliedVersions[wantVersion] {
+			t.Fatalf("Up() results = %+v, want migration version %d applied", results, wantVersion)
 		}
 	}
-	if !version1Applied {
-		t.Fatalf("Up() results = %+v, want migration version 1 applied", results)
-	}
 
-	assertUsersColumns(t, ctx, db)
+	assertUsersColumns00002(t, ctx, db)
 	assertUsersPrimaryKey(t, ctx, db)
-	assertUsersUniqueIndex(t, ctx, db, "users_email_lower_key", "lower(email)")
 	assertUsersUniqueIndex(t, ctx, db, "users_username_lower_key", "lower(username)")
+	assertUsersIndexAbsent(t, ctx, db, "users_email_lower_key")
 
-	if err := insertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000001", "alice", "alice@example.com", "hash-1"); err != nil {
+	if err := insertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000001", "alice", "hash-1", "recovery-hash-1"); err != nil {
 		t.Fatalf("insert base users row: %v", err)
 	}
 
-	err = insertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000002", "bob", "ALICE@EXAMPLE.COM", "hash-2")
-	assertUniqueViolation(t, err, "users_email_lower_key")
+	var city string
+	if err := db.QueryRowContext(ctx, "SELECT city FROM users WHERE id = $1::uuid", "00000000-0000-0000-0000-000000000001").Scan(&city); err != nil {
+		t.Fatalf("query inserted users city: %v", err)
+	}
+	if city != "Другой" {
+		t.Errorf("inserted users city = %q, want %q", city, "Другой")
+	}
 
-	err = insertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000003", "ALICE", "bob@example.com", "hash-3")
+	err = insertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000002", "ALICE", "hash-2", "recovery-hash-2")
 	assertUniqueViolation(t, err, "users_username_lower_key")
 
 	var count int
@@ -56,6 +66,91 @@ func TestUsersMigrationUpSchemaAndUniqueness(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("users row count = %d, want 1", count)
+	}
+}
+
+func TestUsersMigration00002UpDeletesExistingUsers(t *testing.T) {
+	cfg := requireMigrationTestConfig(t)
+	t.Parallel()
+
+	ctx := migrationTestContext(t)
+	db := newMigrationTestDB(t, cfg)
+	provider := newMigrationProvider(t, db, usersMigrationPath)
+
+	if _, err := provider.UpTo(ctx, 1); err != nil {
+		t.Fatalf("UpTo(1) error = %v", err)
+	}
+	if err := insertLegacyUsersRow(ctx, db, "00000000-0000-0000-0000-000000000001", "alice", "alice@example.com", "hash-1"); err != nil {
+		t.Fatalf("insert legacy users row: %v", err)
+	}
+
+	results, err := provider.Up(ctx)
+	if err != nil {
+		t.Fatalf("Up() error = %v", err)
+	}
+	if len(results) != 1 || results[0].Source.Version != 2 {
+		t.Fatalf("Up() results = %+v, want only migration version 2 applied", results)
+	}
+
+	if got := gooseLatestAppliedVersion(t, db); got != 2 {
+		t.Errorf("latest applied version = %d, want 2", got)
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("users row count after 00002 Up = %d, want 0", count)
+	}
+
+	assertUsersColumns00002(t, ctx, db)
+	assertUsersIndexAbsent(t, ctx, db, "users_email_lower_key")
+}
+
+func TestUsersMigration00002DownRestoresSchema(t *testing.T) {
+	cfg := requireMigrationTestConfig(t)
+	t.Parallel()
+
+	ctx := migrationTestContext(t)
+	db := newMigrationTestDB(t, cfg)
+	provider := newMigrationProvider(t, db, usersMigrationPath)
+
+	if _, err := provider.UpTo(ctx, 1); err != nil {
+		t.Fatalf("UpTo(1) error = %v", err)
+	}
+	if err := insertLegacyUsersRow(ctx, db, "00000000-0000-0000-0000-000000000001", "alice", "alice@example.com", "hash-1"); err != nil {
+		t.Fatalf("insert legacy users row: %v", err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("Up() error = %v", err)
+	}
+
+	result, err := provider.Down(ctx)
+	if err != nil {
+		t.Fatalf("Down() error = %v", err)
+	}
+	if got := result.Source.Version; got != 2 {
+		t.Errorf("rolled back migration version = %d, want 2", got)
+	}
+	if got := gooseLatestAppliedVersion(t, db); got != 1 {
+		t.Errorf("latest applied version after Down() = %d, want 1", got)
+	}
+	if !migrationTableExists(t, db, "users") {
+		t.Fatal("users table does not exist after 00002 Down()")
+	}
+
+	assertUsersColumns00001(t, ctx, db)
+	assertUsersPrimaryKey(t, ctx, db)
+	assertUsersUniqueIndex(t, ctx, db, "users_email_lower_key", "lower(email)")
+	assertUsersUniqueIndex(t, ctx, db, "users_username_lower_key", "lower(username)")
+
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		t.Fatalf("count users after 00002 Down: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("users row count after 00002 Down = %d, want 0", count)
 	}
 }
 
@@ -85,7 +180,32 @@ func TestUsersMigrationDown(t *testing.T) {
 	}
 }
 
-func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB) {
+func assertUsersColumns00001(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+
+	assertUsersColumns(t, ctx, db, map[string]usersColumnExpectation{
+		"id":            {dataType: "uuid"},
+		"username":      {dataType: "text"},
+		"email":         {dataType: "text"},
+		"password_hash": {dataType: "text"},
+		"created_at":    {dataType: "timestamp with time zone", defaultContains: "now"},
+	})
+}
+
+func assertUsersColumns00002(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+
+	assertUsersColumns(t, ctx, db, map[string]usersColumnExpectation{
+		"id":                 {dataType: "uuid"},
+		"username":           {dataType: "text"},
+		"password_hash":      {dataType: "text"},
+		"created_at":         {dataType: "timestamp with time zone", defaultContains: "now"},
+		"city":               {dataType: "text", defaultContains: "'Другой'"},
+		"recovery_code_hash": {dataType: "text"},
+	})
+}
+
+func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB, want map[string]usersColumnExpectation) {
 	t.Helper()
 
 	rows, err := db.QueryContext(ctx, `
@@ -106,7 +226,7 @@ func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 
 	got := make(map[string]columnInfo)
-	order := make([]string, 0, 5)
+	order := make([]string, 0, len(want))
 	for rows.Next() {
 		var name string
 		var info columnInfo
@@ -118,17 +238,6 @@ func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("iterate users columns: %v", err)
-	}
-
-	want := map[string]struct {
-		dataType   string
-		hasDefault bool
-	}{
-		"id":            {dataType: "uuid"},
-		"username":      {dataType: "text"},
-		"email":         {dataType: "text"},
-		"password_hash": {dataType: "text"},
-		"created_at":    {dataType: "timestamp with time zone", hasDefault: true},
 	}
 
 	if len(got) != len(want) {
@@ -146,9 +255,9 @@ func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB) {
 		if g.nullable != "NO" {
 			t.Errorf("column %q nullable = %q, want NO", name, g.nullable)
 		}
-		if w.hasDefault {
-			if !g.defaultVal.Valid || !strings.Contains(strings.ToLower(g.defaultVal.String), "now") {
-				t.Errorf("column %q default = %v, want now()", name, g.defaultVal.String)
+		if w.defaultContains != "" {
+			if !g.defaultVal.Valid || !strings.Contains(strings.ToLower(g.defaultVal.String), strings.ToLower(w.defaultContains)) {
+				t.Errorf("column %q default = %v, want value containing %q", name, g.defaultVal.String, w.defaultContains)
 			}
 		} else if g.defaultVal.Valid {
 			t.Errorf("column %q default = %q, want no default", name, g.defaultVal.String)
@@ -204,7 +313,34 @@ func assertUsersUniqueIndex(t *testing.T, ctx context.Context, db *sql.DB, index
 	}
 }
 
-func insertUsersRow(ctx context.Context, db *sql.DB, id, username, email, passwordHash string) error {
+func assertUsersIndexAbsent(t *testing.T, ctx context.Context, db *sql.DB, indexName string) {
+	t.Helper()
+
+	var exists bool
+	err := db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_indexes
+			WHERE schemaname = 'public' AND tablename = 'users' AND indexname = $1
+		)
+	`, indexName).Scan(&exists)
+	if err != nil {
+		t.Fatalf("check index %q absence: %v", indexName, err)
+	}
+	if exists {
+		t.Errorf("index %q exists on users, want absent", indexName)
+	}
+}
+
+func insertUsersRow(ctx context.Context, db *sql.DB, id, username, passwordHash, recoveryCodeHash string) error {
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO users (id, username, password_hash, recovery_code_hash)
+		VALUES ($1::uuid, $2, $3, $4)
+	`, id, username, passwordHash, recoveryCodeHash)
+	return err
+}
+
+func insertLegacyUsersRow(ctx context.Context, db *sql.DB, id, username, email, passwordHash string) error {
 	_, err := db.ExecContext(ctx, `
 		INSERT INTO users (id, username, email, password_hash)
 		VALUES ($1::uuid, $2, $3, $4)
