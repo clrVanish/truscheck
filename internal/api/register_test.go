@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"truscheck/internal/config"
 	"truscheck/internal/user"
 )
 
@@ -84,6 +86,10 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func newTestLogger(level slog.Level, output io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(output, &slog.HandlerOptions{Level: level}))
+}
+
 func decodeLogRecords(t *testing.T, logs *bytes.Buffer) []map[string]any {
 	t.Helper()
 
@@ -144,7 +150,7 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 
 	var logs bytes.Buffer
 
-	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 
 	body := `{"username":"  Alice_1  ","password":"` + testRegisterPassword + `"}`
 	request := httptest.NewRequest(http.MethodPost, registerPath, strings.NewReader(body))
@@ -318,7 +324,7 @@ func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 
 			request := httptest.NewRequest(http.MethodPost, registerPath, strings.NewReader(tc.body))
 			request.Header.Set("Content-Type", "application/json")
@@ -369,7 +375,7 @@ func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 func TestRegisterRouteMethodAndNotFound(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	t.Run("method not allowed", func(t *testing.T) {
 		t.Parallel()
@@ -446,7 +452,7 @@ func TestRegisterHandlerContentType(t *testing.T) {
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, tc.contentType))
@@ -508,7 +514,7 @@ func TestRegisterHandlerBodyTooLarge(t *testing.T) {
 
 	var logs bytes.Buffer
 
-	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newRegisterRequest(bigBody, "application/json"))
@@ -582,7 +588,7 @@ func TestRegisterHandlerTrailingJSON(t *testing.T) {
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newRegisterRequest(tc.body, "application/json"))
@@ -642,7 +648,7 @@ func TestRegisterHandlerConflict(t *testing.T) {
 
 	var logs bytes.Buffer
 
-	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+	handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, "application/json"))
@@ -710,7 +716,7 @@ func TestRegisterHandlerCreatorValidationError(t *testing.T) {
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, "application/json"))
@@ -799,7 +805,7 @@ func TestRegisterHandlerInternalErrors(t *testing.T) {
 
 			var logs bytes.Buffer
 
-			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, NewLogger(slog.LevelInfo, &logs))
+			handler := newRegisterHandler(creator, generator.generate, passwordHasher.hashSecret, recoveryHasher.hashSecret, newTestLogger(slog.LevelInfo, &logs))
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, "application/json"))
@@ -873,5 +879,37 @@ func TestRegisterHandlerInternalErrors(t *testing.T) {
 				testRecoveryCode, testRecoveryCodeMarker, testRecoveryHashMarker, testRecoveryHash,
 				"alice", "password_hash", "recovery_code_hash")
 		})
+	}
+}
+
+func TestRegisterRouteRateLimited(t *testing.T) {
+	t.Parallel()
+
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
+
+	for i := 0; i < authRateLimitRequests; i++ {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, newRegisterRequest(testRegisterValidBody, ""))
+
+		if response.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("request #%d status = %d, want %d; body = %s", i+1, response.Code, http.StatusUnsupportedMediaType, response.Body.String())
+		}
+	}
+
+	limited := httptest.NewRecorder()
+	handler.ServeHTTP(limited, newRegisterRequest(testRegisterValidBody, "application/json"))
+
+	assertMiddlewareJSONError(t, limited, http.StatusTooManyRequests, "too many requests")
+
+	retryAfter := limited.Header().Get("Retry-After")
+	if seconds, err := strconv.Atoi(retryAfter); err != nil || seconds < 1 {
+		t.Errorf("Retry-After = %q, want positive integer seconds", retryAfter)
+	}
+
+	other := httptest.NewRecorder()
+	handler.ServeHTTP(other, newLoginRequest(`{"username":"alice_1","password":"password-value"}`, ""))
+
+	if other.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("login route status = %d, want %d (independent limiter)", other.Code, http.StatusUnsupportedMediaType)
 	}
 }
