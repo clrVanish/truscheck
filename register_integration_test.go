@@ -22,7 +22,7 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 
 	var logs bytes.Buffer
 
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	const (
 		rawPassword  = "  Integr4t10n Pass  "
@@ -188,7 +188,7 @@ func TestRegisterIntegrationConflict(t *testing.T) {
 
 	var logs bytes.Buffer
 
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	baseBody := `{"username":"Alice_01","password":"  BaseP4ssword  "}`
 	baseResponse := httptest.NewRecorder()
@@ -273,7 +273,7 @@ func TestRegisterIntegrationDatabaseFailure(t *testing.T) {
 
 	var logs bytes.Buffer
 
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	pool.Close()
 
