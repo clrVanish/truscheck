@@ -32,10 +32,12 @@ const (
 		RETURNING ` + checkInColumns
 
 	latestCheckInSQL = `
-		SELECT ` + checkInColumns + `
-		FROM check_ins
-		WHERE user_id = $1
-		ORDER BY created_at DESC, id DESC
+		WITH now AS MATERIALIZED (SELECT clock_timestamp() AS ts)
+		SELECT ` + checkInColumns + `,
+		       ROUND(EXTRACT(EPOCH FROM (check_ins.created_at + $2::interval - now.ts)) * 1000000)::bigint
+		FROM check_ins, now
+		WHERE check_ins.user_id = $1
+		ORDER BY check_ins.created_at DESC, check_ins.id DESC
 		LIMIT 1`
 
 	listCheckInsFirstPageSQL = `
@@ -106,20 +108,47 @@ func (r *Repository) Create(ctx context.Context, params CreateCheckInParams) (Ch
 	return created, nil
 }
 
-func (r *Repository) Latest(ctx context.Context, userID uuid.UUID) (CheckIn, error) {
-	if err := validateUserID(userID); err != nil {
-		return CheckIn{}, err
+func (r *Repository) Latest(ctx context.Context, userID uuid.UUID, cooldown time.Duration) (LatestState, error) {
+	if err := validateLatestParams(userID, cooldown); err != nil {
+		return LatestState{}, err
 	}
 
-	created, err := scanCheckIn(r.pool.QueryRow(ctx, latestCheckInSQL, pgtype.UUID{Bytes: userID, Valid: true}))
+	state, err := scanLatestState(r.pool.QueryRow(ctx, latestCheckInSQL,
+		pgtype.UUID{Bytes: userID, Valid: true},
+		pgtype.Interval{Microseconds: cooldown.Microseconds(), Valid: true},
+	))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CheckIn{}, fmt.Errorf("latest check-in: %w: %w", ErrNotFound, err)
+		return LatestState{}, fmt.Errorf("latest check-in: %w: %w", ErrNotFound, err)
 	}
 	if err != nil {
-		return CheckIn{}, fmt.Errorf("latest check-in: %w", err)
+		return LatestState{}, fmt.Errorf("latest check-in: %w", err)
 	}
 
-	return created, nil
+	return state, nil
+}
+
+func scanLatestState(row pgx.Row) (LatestState, error) {
+	var (
+		state  LatestState
+		pgID   pgtype.UUID
+		pgUser pgtype.UUID
+		status string
+		micros int64
+	)
+
+	if err := row.Scan(&pgID, &pgUser, &status, &state.CheckIn.CreatedAt, &micros); err != nil {
+		return LatestState{}, err
+	}
+
+	state.CheckIn.ID = uuid.UUID(pgID.Bytes)
+	state.CheckIn.UserID = uuid.UUID(pgUser.Bytes)
+	state.CheckIn.Status = Status(status)
+	state.CheckIn.CreatedAt = state.CheckIn.CreatedAt.UTC()
+	if micros > 0 {
+		state.Remaining = time.Duration(micros) * time.Microsecond
+	}
+
+	return state, nil
 }
 
 func (r *Repository) ListByUser(ctx context.Context, params ListCheckInsParams) (HistoryPage, error) {
