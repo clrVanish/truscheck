@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 
 	"truscheck/internal/auth"
 	"truscheck/internal/checkin"
+	"truscheck/internal/db/dbtest"
 	"truscheck/internal/session"
 )
 
@@ -101,14 +102,14 @@ func decodeCheckInCreatedResponse(t *testing.T, response *httptest.ResponseRecor
 }
 
 func TestCheckInsIntegrationCreate(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const (
 		username    = "integ_checkin_user"
@@ -155,7 +156,7 @@ func TestCheckInsIntegrationCreate(t *testing.T) {
 		t.Errorf("persisted created_at = %v, want %v", persistedCreatedAt, created.createdAt.Truncate(time.Microsecond))
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count = %d, want 1", got)
 	}
 
@@ -179,14 +180,14 @@ func TestCheckInsIntegrationCreate(t *testing.T) {
 }
 
 func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const rawPassword = "  RepeatP4ss  "
 	userID := registerLoginTestUser(t, handler, "repeat_checkin_user", rawPassword)
@@ -219,7 +220,7 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 		return rowUserID, rowStatus, rowCreatedAt
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before second create: %v", err)
 	}
 	baselineUserID, baselineStatus, baselineCreatedAt := readFirstRow()
@@ -240,7 +241,7 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 			afterSecondUserID, afterSecondStatus, afterSecondCreatedAt, baselineUserID, baselineStatus, baselineCreatedAt)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before third create: %v", err)
 	}
 	baselineUserID, baselineStatus, baselineCreatedAt = readFirstRow()
@@ -261,7 +262,7 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 			afterThirdUserID, afterThirdStatus, afterThirdCreatedAt, baselineUserID, baselineStatus, baselineCreatedAt)
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 3 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 3 {
 		t.Errorf("check_ins row count = %d, want 3", got)
 	}
 
@@ -277,14 +278,14 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 }
 
 func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const (
 		usernameA    = "owner_checkin_a"
@@ -304,7 +305,7 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 		t.Errorf("wearing status = %q, want %q", wearing.status, "wearing_underwear")
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before second create: %v", err)
 	}
 
@@ -315,7 +316,7 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 		t.Errorf("not wearing status = %q, want %q", notWearing.status, "not_wearing_underwear")
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Fatalf("check_ins row count after valid creates = %d, want 2", got)
 	}
 	var userACount int
@@ -329,7 +330,7 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 	unknownStatusResponse := httptest.NewRecorder()
 	handler.ServeHTTP(unknownStatusResponse, newCheckInIntegrationRequest(tokenA, `{"status":"wearing_socks"}`))
 	assertCheckInJSONError(t, unknownStatusResponse, http.StatusBadRequest, "invalid request")
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after unknown status = %d, want 2", got)
 	}
 
@@ -337,7 +338,7 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 	foreignUserResponse := httptest.NewRecorder()
 	handler.ServeHTTP(foreignUserResponse, newCheckInIntegrationRequest(tokenA, foreignUserBody))
 	assertCheckInJSONError(t, foreignUserResponse, http.StatusBadRequest, "invalid request")
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after foreign user_id body = %d, want 2", got)
 	}
 
@@ -345,11 +346,11 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 	createdAtResponse := httptest.NewRecorder()
 	handler.ServeHTTP(createdAtResponse, newCheckInIntegrationRequest(tokenA, createdAtBody))
 	assertCheckInJSONError(t, createdAtResponse, http.StatusBadRequest, "invalid request")
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after created_at body = %d, want 2", got)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before spoofed create: %v", err)
 	}
 
@@ -371,7 +372,7 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 		t.Errorf("spoofed check-in owner = %q, want token owner %q", spoofedOwner, userAID.String())
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 3 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 3 {
 		t.Errorf("check_ins row count after spoofed request = %d, want 3", got)
 	}
 	var userBCount int
@@ -384,13 +385,13 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 }
 
 func TestCheckInsIntegrationRequiresAuth(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, testCheckInCooldown, discardLogger())
+	handler := NewHandler(pool, testCheckInCooldown, discardLogger())
 
 	unknownToken, err := auth.GenerateToken()
 	if err != nil {
@@ -439,21 +440,21 @@ func TestCheckInsIntegrationRequiresAuth(t *testing.T) {
 		})
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 0 {
 		t.Errorf("check_ins row count after unauthorized requests = %d, want 0", got)
 	}
 }
 
 func TestCheckInsIntegrationDatabaseFailure(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, testCheckInCooldown, logger)
+	logger := newTestLogger(slog.LevelInfo, &logs)
+	handler := NewHandler(pool, testCheckInCooldown, logger)
 
 	const (
 		username    = "fail_checkin_user"
@@ -468,7 +469,7 @@ func TestCheckInsIntegrationDatabaseFailure(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "SELECT current_database()").Scan(&dbName); err != nil {
 		t.Fatalf("query current database: %v", err)
 	}
-	closedPool, err := pgxpool.New(ctx, migrationTestDSN(cfg, dbName))
+	closedPool, err := pgxpool.New(ctx, dbtest.DSN(cfg, dbName))
 	if err != nil {
 		t.Fatalf("open second pgxpool: %v", err)
 	}
@@ -496,7 +497,7 @@ func TestCheckInsIntegrationDatabaseFailure(t *testing.T) {
 		"closed pool", cfg.Host, cfg.Name, dbName,
 		token, auth.HashToken(token), rawPassword, passMark, username, "wearing_underwear")
 
-	if got := countCheckInsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 0 {
 		t.Errorf("check_ins row count = %d, want 0", got)
 	}
 
