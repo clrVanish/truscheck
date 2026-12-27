@@ -1,4 +1,4 @@
-package main
+package session_test
 
 import (
 	"context"
@@ -10,18 +10,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"truscheck/internal/db/dbtest"
 	"truscheck/internal/session"
 )
 
 func TestSessionRepositoryCreate(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -86,7 +87,7 @@ func TestSessionRepositoryCreate(t *testing.T) {
 		t.Errorf("persisted created_at = %v, want %v", persistedCreatedAt, created.CreatedAt)
 	}
 
-	if got := countSessionsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
 		t.Errorf("sessions row count = %d, want 1", got)
 	}
 }
@@ -160,18 +161,18 @@ func TestSessionRepositoryCreateRejectsInvalidInput(t *testing.T) {
 }
 
 func TestSessionRepositoryCreateConflictsAndFK(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	aliceID := uuid.New()
 	bobID := uuid.New()
-	if err := insertUsersRow(ctx, db, aliceID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, aliceID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert alice: %v", err)
 	}
-	if err := insertUsersRow(ctx, db, bobID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, bobID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert bob: %v", err)
 	}
 
@@ -191,7 +192,7 @@ func TestSessionRepositoryCreateConflictsAndFK(t *testing.T) {
 		TokenHash: "duplicate-hash",
 		ExpiresAt: expiresAt,
 	})
-	assertPgError(t, err, "23505", "sessions_pkey")
+	dbtest.AssertPgError(t, err, "23505", "sessions_pkey")
 	if errors.Is(err, session.ErrNotFound) {
 		t.Errorf("duplicate Create() error = %v, must not match ErrNotFound", err)
 	}
@@ -201,25 +202,25 @@ func TestSessionRepositoryCreateConflictsAndFK(t *testing.T) {
 		TokenHash: "unknown-user-hash",
 		ExpiresAt: expiresAt,
 	})
-	assertPgError(t, err, "23503", "sessions_user_id_fkey")
+	dbtest.AssertPgError(t, err, "23503", "sessions_user_id_fkey")
 	if errors.Is(err, session.ErrNotFound) {
 		t.Errorf("unknown user Create() error = %v, must not match ErrNotFound", err)
 	}
 
-	if got := countSessionsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
 		t.Errorf("sessions row count = %d, want 1", got)
 	}
 }
 
 func TestSessionRepositoryCreateCanceledContext(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -238,20 +239,20 @@ func TestSessionRepositoryCreateCanceledContext(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Create() error = %v, want errors.Is(_, context.Canceled)", err)
 	}
-	if got := countSessionsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 0 {
 		t.Errorf("sessions row count = %d, want 0", got)
 	}
 }
 
 func TestSessionRepositoryGetByTokenHash(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -316,14 +317,14 @@ func TestSessionRepositoryGetByTokenHash(t *testing.T) {
 }
 
 func TestSessionRepositoryGetByTokenHashDBErrors(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -359,5 +360,121 @@ func TestSessionRepositoryGetByTokenHashDBErrors(t *testing.T) {
 	}
 	if errors.Is(err, session.ErrNotFound) {
 		t.Errorf("GetByTokenHash(closed pool) error = %v, must not match ErrNotFound", err)
+	}
+}
+
+func TestSessionRepositoryDeleteByTokenHashRejectsInvalidInput(t *testing.T) {
+	t.Parallel()
+
+	repo := session.NewRepository(nil)
+
+	for _, invalidHash := range []string{"", " \t\n"} {
+		err := repo.DeleteByTokenHash(context.Background(), invalidHash)
+		if !errors.Is(err, session.ErrInvalidTokenHash) {
+			t.Fatalf("DeleteByTokenHash(%q) error = %v, want ErrInvalidTokenHash", invalidHash, err)
+		}
+		if strings.Contains(err.Error(), "\t") || strings.Contains(err.Error(), "\n") {
+			t.Fatalf("DeleteByTokenHash() error %q echoes the token hash", err.Error())
+		}
+	}
+}
+
+func TestSessionRepositoryDeleteByTokenHash(t *testing.T) {
+	cfg := dbtest.RequireConfig(t)
+	t.Parallel()
+
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
+
+	aliceID := uuid.New()
+	bobID := uuid.New()
+	if err := dbtest.InsertUsersRow(ctx, db, aliceID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+		t.Fatalf("insert alice: %v", err)
+	}
+	if err := dbtest.InsertUsersRow(ctx, db, bobID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
+		t.Fatalf("insert bob: %v", err)
+	}
+
+	repo := session.NewRepository(pool)
+	expiresAt := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+	for _, params := range []session.CreateSessionParams{
+		{UserID: aliceID, TokenHash: "alice-hash", ExpiresAt: expiresAt},
+		{UserID: bobID, TokenHash: "bob-hash", ExpiresAt: expiresAt},
+	} {
+		if _, err := repo.Create(ctx, params); err != nil {
+			t.Fatalf("Create(%q) error = %v", params.TokenHash, err)
+		}
+	}
+
+	if err := repo.DeleteByTokenHash(ctx, "alice-hash"); err != nil {
+		t.Fatalf("DeleteByTokenHash(alice-hash) error = %v", err)
+	}
+
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
+		t.Fatalf("sessions row count after delete = %d, want 1", got)
+	}
+
+	var remainingHash string
+	if err := db.QueryRowContext(ctx, "SELECT token_hash FROM sessions").Scan(&remainingHash); err != nil {
+		t.Fatalf("query remaining session: %v", err)
+	}
+	if remainingHash != "bob-hash" {
+		t.Errorf("remaining token_hash = %q, want %q", remainingHash, "bob-hash")
+	}
+
+	if _, err := repo.GetByTokenHash(ctx, "alice-hash"); !errors.Is(err, session.ErrNotFound) {
+		t.Errorf("GetByTokenHash(alice-hash) error = %v, want ErrNotFound", err)
+	}
+
+	if err := repo.DeleteByTokenHash(ctx, "missing-hash"); err != nil {
+		t.Errorf("DeleteByTokenHash(missing-hash) error = %v, want nil", err)
+	}
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
+		t.Errorf("sessions row count after missing delete = %d, want 1", got)
+	}
+}
+
+func TestSessionRepositoryDeleteByTokenHashDBErrors(t *testing.T) {
+	cfg := dbtest.RequireConfig(t)
+	t.Parallel()
+
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
+
+	userID := uuid.New()
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+		t.Fatalf("insert users row: %v", err)
+	}
+
+	repo := session.NewRepository(pool)
+	const tokenHash = "active-hash"
+	if _, err := repo.Create(ctx, session.CreateSessionParams{
+		UserID:    userID,
+		TokenHash: tokenHash,
+		ExpiresAt: time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	err := repo.DeleteByTokenHash(canceledCtx, tokenHash)
+	if err == nil {
+		t.Fatal("DeleteByTokenHash(canceled context) error = nil, want error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("DeleteByTokenHash(canceled context) error = %v, want errors.Is(_, context.Canceled)", err)
+	}
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
+		t.Errorf("sessions row count after canceled delete = %d, want 1", got)
+	}
+
+	pool.Close()
+
+	err = repo.DeleteByTokenHash(ctx, tokenHash)
+	if err == nil {
+		t.Fatal("DeleteByTokenHash(closed pool) error = nil, want database error")
 	}
 }
