@@ -18,9 +18,9 @@ func TestSessionsMigrationUpSchema(t *testing.T) {
 	db := newMigrationTestDB(t, cfg)
 	provider := newMigrationProvider(t, db, usersMigrationPath)
 
-	results, err := provider.Up(ctx)
+	results, err := provider.UpTo(ctx, 3)
 	if err != nil {
-		t.Fatalf("Up() error = %v", err)
+		t.Fatalf("UpTo(3) error = %v", err)
 	}
 
 	appliedVersions := make(map[int64]bool, len(results))
@@ -57,8 +57,8 @@ func TestSessionsMigrationConstraints(t *testing.T) {
 	db := newMigrationTestDB(t, cfg)
 	provider := newMigrationProvider(t, db, usersMigrationPath)
 
-	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("Up() error = %v", err)
+	if _, err := provider.UpTo(ctx, 3); err != nil {
+		t.Fatalf("UpTo(3) error = %v", err)
 	}
 
 	const userID = "00000000-0000-0000-0000-000000000001"
@@ -97,8 +97,8 @@ func TestSessionsMigrationDown(t *testing.T) {
 	db := newMigrationTestDB(t, cfg)
 	provider := newMigrationProvider(t, db, usersMigrationPath)
 
-	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("Up() error = %v", err)
+	if _, err := provider.UpTo(ctx, 3); err != nil {
+		t.Fatalf("UpTo(3) error = %v", err)
 	}
 
 	const userID = "00000000-0000-0000-0000-000000000001"
