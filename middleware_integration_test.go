@@ -49,7 +49,7 @@ func TestMiddlewareIntegrationLoginToken(t *testing.T) {
 
 	var logs bytes.Buffer
 	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, logger)
+	handler := newHandler(pool, defaultCheckInCooldown, logger)
 
 	const (
 		rawPassword = "  MiddleP4ss  "
@@ -169,7 +169,7 @@ func TestMiddlewareIntegrationRejectsExpired(t *testing.T) {
 
 	var logs bytes.Buffer
 	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, logger)
+	handler := newHandler(pool, defaultCheckInCooldown, logger)
 
 	const rawPassword = "  ExpiredP4ss  "
 	userID := registerLoginTestUser(t, handler, "  Expired_User  ", rawPassword)
@@ -215,7 +215,7 @@ func TestMiddlewareIntegrationIgnoresUntrustedUserID(t *testing.T) {
 
 	var logs bytes.Buffer
 	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, logger)
+	handler := newHandler(pool, defaultCheckInCooldown, logger)
 
 	const rawPassword = "  TrustedP4ss  "
 	userID := registerLoginTestUser(t, handler, "  Trusted_User  ", rawPassword)
