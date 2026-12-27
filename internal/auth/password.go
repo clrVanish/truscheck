@@ -2,9 +2,12 @@ package auth
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -25,7 +28,18 @@ const (
 	argon2KeyLength   uint32 = 32
 )
 
-var ErrInvalidPassword = errors.New("invalid password")
+var (
+	ErrInvalidPassword = errors.New("invalid password")
+	ErrMalformedHash   = errors.New("malformed password hash")
+)
+
+type passwordHashParams struct {
+	memory  uint32
+	time    uint32
+	threads uint8
+	salt    []byte
+	key     []byte
+}
 
 func ValidatePassword(password string) error {
 	if len(password) < PasswordMinLength || len(password) > PasswordMaxLength {
@@ -41,6 +55,108 @@ func HashPassword(password string) (string, error) {
 	}
 
 	return hashSecret(password, "password")
+}
+
+// VerifyPassword reports whether password matches the stored Argon2id PHC hash.
+// Parameters and salt are read from the stored hash, and the derived key is
+// compared with constant-time comparison. Password length policy is not applied here.
+func VerifyPassword(password, encodedHash string) (bool, error) {
+	params, err := parsePasswordHash(encodedHash)
+	if err != nil {
+		return false, err
+	}
+
+	derived := argon2.IDKey([]byte(password), params.salt, params.time, params.memory, params.threads, uint32(len(params.key)))
+
+	return subtle.ConstantTimeCompare(derived, params.key) == 1, nil
+}
+
+func parsePasswordHash(encodedHash string) (passwordHashParams, error) {
+	parts := strings.Split(encodedHash, "$")
+	if len(parts) != 6 || parts[0] != "" {
+		return passwordHashParams{}, fmt.Errorf("%w: invalid format", ErrMalformedHash)
+	}
+
+	if parts[1] != "argon2id" {
+		return passwordHashParams{}, fmt.Errorf("%w: unsupported algorithm", ErrMalformedHash)
+	}
+
+	if parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
+		return passwordHashParams{}, fmt.Errorf("%w: unsupported version", ErrMalformedHash)
+	}
+
+	memory, timeCost, threads, err := parseArgon2Params(parts[3])
+	if err != nil {
+		return passwordHashParams{}, err
+	}
+
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil || len(salt) == 0 {
+		return passwordHashParams{}, fmt.Errorf("%w: invalid salt", ErrMalformedHash)
+	}
+
+	key, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil || len(key) == 0 {
+		return passwordHashParams{}, fmt.Errorf("%w: invalid key", ErrMalformedHash)
+	}
+
+	return passwordHashParams{
+		memory:  memory,
+		time:    timeCost,
+		threads: threads,
+		salt:    salt,
+		key:     key,
+	}, nil
+}
+
+func parseArgon2Params(raw string) (uint32, uint32, uint8, error) {
+	var (
+		memory   uint32
+		timeCost uint32
+		threads  uint8
+		seen     = make(map[string]bool, 3)
+	)
+
+	for _, pair := range strings.Split(raw, ",") {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok || seen[name] {
+			return 0, 0, 0, fmt.Errorf("%w: invalid parameters", ErrMalformedHash)
+		}
+
+		seen[name] = true
+
+		switch name {
+		case "m":
+			parsed, err := strconv.ParseUint(value, 10, 32)
+			if err != nil || parsed == 0 {
+				return 0, 0, 0, fmt.Errorf("%w: invalid parameters", ErrMalformedHash)
+			}
+
+			memory = uint32(parsed)
+		case "t":
+			parsed, err := strconv.ParseUint(value, 10, 32)
+			if err != nil || parsed == 0 {
+				return 0, 0, 0, fmt.Errorf("%w: invalid parameters", ErrMalformedHash)
+			}
+
+			timeCost = uint32(parsed)
+		case "p":
+			parsed, err := strconv.ParseUint(value, 10, 8)
+			if err != nil || parsed == 0 {
+				return 0, 0, 0, fmt.Errorf("%w: invalid parameters", ErrMalformedHash)
+			}
+
+			threads = uint8(parsed)
+		default:
+			return 0, 0, 0, fmt.Errorf("%w: invalid parameters", ErrMalformedHash)
+		}
+	}
+
+	if len(seen) != 3 {
+		return 0, 0, 0, fmt.Errorf("%w: invalid parameters", ErrMalformedHash)
+	}
+
+	return memory, timeCost, threads, nil
 }
 
 func hashSecret(secret, label string) (string, error) {
