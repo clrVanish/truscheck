@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"truscheck/internal/auth"
+	"truscheck/internal/db/dbtest"
 )
 
 func parseRetryAfterSeconds(t *testing.T, response *httptest.ResponseRecorder) int {
@@ -28,14 +29,14 @@ func parseRetryAfterSeconds(t *testing.T, response *httptest.ResponseRecorder) i
 }
 
 func TestCheckInCooldownIntegrationCreateRejectsRepeat(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const (
 		username    = "cooldown_repeat_user"
@@ -63,7 +64,7 @@ func TestCheckInCooldownIntegrationCreateRejectsRepeat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query stored check-in: %v", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Fatalf("check_ins row count after first create = %d, want 1", got)
 	}
 
@@ -81,7 +82,7 @@ func TestCheckInCooldownIntegrationCreateRejectsRepeat(t *testing.T) {
 		t.Errorf("Retry-After for other status = %d, want in [1, 3600]", seconds)
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count after rejected repeats = %d, want 1", got)
 	}
 
@@ -127,13 +128,13 @@ func TestCheckInCooldownIntegrationCreateRejectsRepeat(t *testing.T) {
 }
 
 func TestCheckInCooldownIntegrationExpiryAndBoundary(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, testCheckInCooldown, discardLogger())
+	handler := NewHandler(pool, testCheckInCooldown, discardLogger())
 
 	const (
 		username    = "cooldown_boundary_user"
@@ -147,25 +148,25 @@ func TestCheckInCooldownIntegrationExpiryAndBoundary(t *testing.T) {
 	handler.ServeHTTP(firstResponse, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
 	decodeCheckInCreatedResponse(t, firstResponse)
 
-	if err := setUserCheckInsAge(ctx, db, userID, testCheckInCooldown-time.Second); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, testCheckInCooldown-time.Second); err != nil {
 		t.Fatalf("age check-ins just inside cooldown: %v", err)
 	}
 
 	insideResponse := httptest.NewRecorder()
 	handler.ServeHTTP(insideResponse, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
 	assertCheckInCooldownError(t, insideResponse, "1")
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count after inside-cooldown request = %d, want 1", got)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, testCheckInCooldown); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, testCheckInCooldown); err != nil {
 		t.Fatalf("age check-ins to cooldown boundary: %v", err)
 	}
 
 	boundaryResponse := httptest.NewRecorder()
 	handler.ServeHTTP(boundaryResponse, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
 	decodeCheckInCreatedResponse(t, boundaryResponse)
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after boundary create = %d, want 2", got)
 	}
 
@@ -178,13 +179,13 @@ func TestCheckInCooldownIntegrationExpiryAndBoundary(t *testing.T) {
 }
 
 func TestCheckInCooldownIntegrationPerUserIsolation(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, testCheckInCooldown, discardLogger())
+	handler := NewHandler(pool, testCheckInCooldown, discardLogger())
 
 	const (
 		usernameA    = "cooldown_isolation_a"
@@ -210,7 +211,7 @@ func TestCheckInCooldownIntegrationPerUserIsolation(t *testing.T) {
 	handler.ServeHTTP(bResponse, newCheckInIntegrationRequest(tokenB, `{"status":"wearing_underwear"}`))
 	decodeCheckInCreatedResponse(t, bResponse)
 
-	if err := setUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
 		t.Fatalf("age user A check-ins: %v", err)
 	}
 
@@ -235,19 +236,19 @@ func TestCheckInCooldownIntegrationPerUserIsolation(t *testing.T) {
 		}
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 3 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 3 {
 		t.Errorf("check_ins row count = %d, want 3", got)
 	}
 }
 
 func TestCheckInCooldownIntegrationConcurrentSameUser(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, testCheckInCooldown, discardLogger())
+	handler := NewHandler(pool, testCheckInCooldown, discardLogger())
 
 	const (
 		username    = "cooldown_concurrent_user"
@@ -311,19 +312,19 @@ func TestCheckInCooldownIntegrationConcurrentSameUser(t *testing.T) {
 	if userRows != 1 {
 		t.Errorf("user check_ins rows = %d, want 1", userRows)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count = %d, want 1", got)
 	}
 }
 
 func TestCheckInCooldownIntegrationConcurrentDifferentUsers(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, testCheckInCooldown, discardLogger())
+	handler := NewHandler(pool, testCheckInCooldown, discardLogger())
 
 	const (
 		usernameA    = "cooldown_parallel_a"
@@ -399,7 +400,7 @@ func TestCheckInCooldownIntegrationConcurrentDifferentUsers(t *testing.T) {
 			t.Errorf("user %s check_ins rows = %d, want 1", userID, rows)
 		}
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count = %d, want 2", got)
 	}
 }
