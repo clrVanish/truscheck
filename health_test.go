@@ -42,7 +42,7 @@ func TestHealthHandler(t *testing.T) {
 		},
 	}
 
-	handler := newHandler(nil, discardLogger())
+	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,7 +71,7 @@ func TestHealthHandler(t *testing.T) {
 }
 
 func TestHealthHandlerMethodNotAllowedHeader(t *testing.T) {
-	handler := newHandler(nil, discardLogger())
+	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
 
 	request := httptest.NewRequest(http.MethodPost, healthPath, nil)
 	response := httptest.NewRecorder()
