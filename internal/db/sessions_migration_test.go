@@ -1,22 +1,21 @@
-package main
+package db_test
 
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
+	"truscheck/internal/db/dbtest"
 )
 
 func TestSessionsMigrationUpSchema(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	results, err := provider.UpTo(ctx, 3)
 	if err != nil {
@@ -33,7 +32,7 @@ func TestSessionsMigrationUpSchema(t *testing.T) {
 		}
 	}
 
-	if !migrationTableExists(t, db, "sessions") {
+	if !dbtest.TableExists(t, db, "sessions") {
 		t.Fatal("sessions table does not exist after Up()")
 	}
 
@@ -50,33 +49,33 @@ func TestSessionsMigrationUpSchema(t *testing.T) {
 }
 
 func TestSessionsMigrationConstraints(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	if _, err := provider.UpTo(ctx, 3); err != nil {
 		t.Fatalf("UpTo(3) error = %v", err)
 	}
 
 	const userID = "00000000-0000-0000-0000-000000000001"
-	if err := insertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
-	if err := insertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z"); err != nil {
+	if err := dbtest.InsertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z"); err != nil {
 		t.Fatalf("insert session row: %v", err)
 	}
 
-	err := insertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z")
+	err := dbtest.InsertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z")
 	assertUniqueViolation(t, err, "sessions_pkey")
 
-	err = insertSessionRow(ctx, db, "00000000-0000-0000-0000-000000000099", "token-hash-2", "2026-12-27T12:00:00Z")
-	assertPgError(t, err, "23503", "sessions_user_id_fkey")
+	err = dbtest.InsertSessionRow(ctx, db, "00000000-0000-0000-0000-000000000099", "token-hash-2", "2026-12-27T12:00:00Z")
+	dbtest.AssertPgError(t, err, "23503", "sessions_user_id_fkey")
 
-	if got := countSessionsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
 		t.Errorf("sessions row count = %d, want 1", got)
 	}
 
@@ -84,28 +83,28 @@ func TestSessionsMigrationConstraints(t *testing.T) {
 		t.Fatalf("delete user: %v", err)
 	}
 
-	if got := countSessionsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 0 {
 		t.Errorf("sessions row count after user delete = %d, want 0 (ON DELETE CASCADE)", got)
 	}
 }
 
 func TestSessionsMigrationDown(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	if _, err := provider.UpTo(ctx, 3); err != nil {
 		t.Fatalf("UpTo(3) error = %v", err)
 	}
 
 	const userID = "00000000-0000-0000-0000-000000000001"
-	if err := insertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
-	if err := insertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z"); err != nil {
+	if err := dbtest.InsertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z"); err != nil {
 		t.Fatalf("insert session row: %v", err)
 	}
 
@@ -119,13 +118,13 @@ func TestSessionsMigrationDown(t *testing.T) {
 	if got := gooseLatestAppliedVersion(t, db); got != 2 {
 		t.Errorf("latest applied version after Down() = %d, want 2", got)
 	}
-	if migrationTableExists(t, db, "sessions") {
+	if dbtest.TableExists(t, db, "sessions") {
 		t.Error("sessions table still exists after 00003 Down()")
 	}
-	if !migrationTableExists(t, db, "users") {
+	if !dbtest.TableExists(t, db, "users") {
 		t.Fatal("users table does not exist after 00003 Down()")
 	}
-	if got := countUsersRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountUsersRows(t, ctx, db); got != 1 {
 		t.Errorf("users row count after 00003 Down() = %d, want 1", got)
 	}
 
@@ -135,7 +134,7 @@ func TestSessionsMigrationDown(t *testing.T) {
 	if got := gooseLatestAppliedVersion(t, db); got != 0 {
 		t.Errorf("latest applied version after DownTo(0) = %d, want 0", got)
 	}
-	if migrationTableExists(t, db, "users") {
+	if dbtest.TableExists(t, db, "users") {
 		t.Error("users table still exists after DownTo(0)")
 	}
 }
@@ -228,41 +227,5 @@ func assertApplicationTables(t *testing.T, ctx context.Context, db *sql.DB, want
 
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("application tables = %v, want %v (excluding goose_db_version)", got, want)
-	}
-}
-
-func insertSessionRow(ctx context.Context, db *sql.DB, userID, tokenHash, expiresAt string) error {
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO sessions (user_id, token_hash, expires_at)
-		VALUES ($1::uuid, $2, $3::timestamptz)
-	`, userID, tokenHash, expiresAt)
-	return err
-}
-
-func countSessionsRows(t *testing.T, ctx context.Context, db *sql.DB) int {
-	t.Helper()
-
-	var count int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions").Scan(&count); err != nil {
-		t.Fatalf("count sessions rows: %v", err)
-	}
-	return count
-}
-
-func assertPgError(t *testing.T, err error, wantCode, wantConstraint string) {
-	t.Helper()
-
-	if err == nil {
-		t.Fatalf("error = nil, want PostgreSQL error %s (%s)", wantCode, wantConstraint)
-	}
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) {
-		t.Fatalf("error = %v, want *pgconn.PgError", err)
-	}
-	if pgErr.Code != wantCode {
-		t.Errorf("PostgreSQL error code = %q, want %q", pgErr.Code, wantCode)
-	}
-	if pgErr.ConstraintName != wantConstraint {
-		t.Errorf("PostgreSQL constraint name = %q, want %q", pgErr.ConstraintName, wantConstraint)
 	}
 }
