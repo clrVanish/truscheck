@@ -15,11 +15,19 @@ const (
 	StatusNotWearingUnderwear Status = "not_wearing_underwear"
 )
 
+const (
+	DefaultHistoryLimit = 20
+	MaxHistoryLimit     = 100
+)
+
 var (
 	ErrInvalidStatus   = errors.New("invalid check-in status")
 	ErrInvalidUserID   = errors.New("invalid check-in user id")
 	ErrInvalidCooldown = errors.New("invalid check-in cooldown")
 	ErrCooldownActive  = errors.New("check-in cooldown active")
+	ErrNotFound        = errors.New("check-in not found")
+	ErrInvalidLimit    = errors.New("invalid check-in history limit")
+	ErrInvalidCursor   = errors.New("invalid check-in history cursor")
 )
 
 type CooldownError struct {
@@ -45,6 +53,22 @@ type CreateCheckInParams struct {
 	Cooldown time.Duration
 }
 
+type HistoryCursor struct {
+	CreatedAt time.Time
+	ID        uuid.UUID
+}
+
+type ListCheckInsParams struct {
+	UserID uuid.UUID
+	Limit  int
+	Cursor *HistoryCursor
+}
+
+type HistoryPage struct {
+	Items      []CheckIn
+	NextCursor *HistoryCursor
+}
+
 func ParseStatus(raw string) (Status, error) {
 	status := Status(raw)
 	switch status {
@@ -56,8 +80,8 @@ func ParseStatus(raw string) (Status, error) {
 }
 
 func validateCreateParams(params CreateCheckInParams) error {
-	if params.UserID == uuid.Nil {
-		return fmt.Errorf("%w: must not be nil", ErrInvalidUserID)
+	if err := validateUserID(params.UserID); err != nil {
+		return err
 	}
 
 	if _, err := ParseStatus(string(params.Status)); err != nil {
@@ -69,4 +93,40 @@ func validateCreateParams(params CreateCheckInParams) error {
 	}
 
 	return nil
+}
+
+func validateUserID(userID uuid.UUID) error {
+	if userID == uuid.Nil {
+		return fmt.Errorf("%w: must not be nil", ErrInvalidUserID)
+	}
+
+	return nil
+}
+
+func validateHistoryCursor(cursor *HistoryCursor) error {
+	if cursor == nil {
+		return nil
+	}
+
+	if cursor.CreatedAt.IsZero() {
+		return fmt.Errorf("%w: created_at must not be zero", ErrInvalidCursor)
+	}
+
+	if cursor.ID == uuid.Nil {
+		return fmt.Errorf("%w: id must not be nil", ErrInvalidCursor)
+	}
+
+	return nil
+}
+
+func validateListCheckInsParams(params ListCheckInsParams) error {
+	if err := validateUserID(params.UserID); err != nil {
+		return err
+	}
+
+	if params.Limit < 1 || params.Limit > MaxHistoryLimit {
+		return fmt.Errorf("%w: must be between 1 and %d", ErrInvalidLimit, MaxHistoryLimit)
+	}
+
+	return validateHistoryCursor(params.Cursor)
 }
