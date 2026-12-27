@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"context"
@@ -13,8 +13,12 @@ import (
 )
 
 const (
-	loginPath      = "/api/v1/auth/login"
-	accessTokenTTL = 365 * 24 * time.Hour
+	loginPath  = "/api/v1/auth/login"
+	logoutPath = "/api/v1/auth/logout"
+
+	// accessTokenTTL is the MVP bearer token lifetime: there are no refresh
+	// tokens, and the current session can be revoked with POST /api/v1/auth/logout.
+	accessTokenTTL = 24 * time.Hour
 )
 
 const (
@@ -162,4 +166,42 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *loginHandler) writeServerError(w http.ResponseWriter, err error) {
 	h.logger.Error("user login failed", "error", err)
 	writeError(w, http.StatusInternalServerError, msgInternalServerError)
+}
+
+type sessionDeleter interface {
+	DeleteByTokenHash(context.Context, string) error
+}
+
+type logoutHandler struct {
+	sessions sessionDeleter
+	logger   *slog.Logger
+}
+
+func newLogoutHandler(sessions sessionDeleter, logger *slog.Logger) http.Handler {
+	return &logoutHandler{
+		sessions: sessions,
+		logger:   logger,
+	}
+}
+
+func (h *logoutHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	tokenHash, hashOK := tokenHashFromContext(r.Context())
+	if !ok || !hashOK {
+		writeError(w, http.StatusUnauthorized, msgUnauthorized)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), requestDBTimeout)
+	defer cancel()
+
+	if err := h.sessions.DeleteByTokenHash(ctx, tokenHash); err != nil {
+		h.logger.Error("user logout failed", "error", err)
+		writeError(w, http.StatusInternalServerError, msgInternalServerError)
+		return
+	}
+
+	h.logger.Info("user logged out", "user_id", userID.String())
+
+	w.WriteHeader(http.StatusNoContent)
 }
