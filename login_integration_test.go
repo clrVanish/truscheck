@@ -53,7 +53,7 @@ func TestLoginIntegrationSuccess(t *testing.T) {
 	db, pool := newRepositoryTestEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	const (
 		rawPassword  = "  Integr4t10n Pass  "
@@ -210,7 +210,7 @@ func TestLoginIntegrationInvalidCredentials(t *testing.T) {
 	db, pool := newRepositoryTestEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	const (
 		rawPassword  = "  CredP4ssword  "
@@ -273,7 +273,7 @@ func TestLoginIntegrationDatabaseFailure(t *testing.T) {
 	db, pool := newRepositoryTestEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	pool.Close()
 
