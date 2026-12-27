@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"time"
 )
 
 const (
@@ -40,6 +41,9 @@ const (
 	dbSSLModeRequire    = "require"
 	dbSSLModeVerifyCA   = "verify-ca"
 	dbSSLModeVerifyFull = "verify-full"
+
+	envCheckInCooldown     = "CHECKIN_COOLDOWN"
+	defaultCheckInCooldown = time.Hour
 )
 
 var (
@@ -48,12 +52,15 @@ var (
 	errMissingDBPassword = errors.New("required environment variable DB_PASSWORD is not set")
 	errEmptyDBVariable   = errors.New("database environment variable must not be empty")
 	errInvalidDBSSLMode  = errors.New("invalid DB_SSLMODE, expected one of: disable, allow, prefer, require, verify-ca, verify-full")
+
+	errInvalidCheckInCooldown = errors.New("invalid CHECKIN_COOLDOWN, expected positive duration in s, m or h (e.g. 30s, 15m, 2h, 1h30m)")
 )
 
 type config struct {
-	Addr     string
-	LogLevel *slog.Level
-	DB       dbConfig
+	Addr            string
+	LogLevel        *slog.Level
+	DB              dbConfig
+	CheckInCooldown time.Duration
 }
 
 type dbConfig struct {
@@ -94,10 +101,21 @@ func loadConfig() (config, error) {
 		return config{}, err
 	}
 
+	cooldown := defaultCheckInCooldown
+
+	cooldownValue, cooldownIsSet := os.LookupEnv(envCheckInCooldown)
+	if cooldownIsSet {
+		cooldown, err = parseCheckInCooldown(cooldownValue)
+		if err != nil {
+			return config{}, err
+		}
+	}
+
 	return config{
-		Addr:     validatedAddr,
-		LogLevel: &logLevel,
-		DB:       db,
+		Addr:            validatedAddr,
+		LogLevel:        &logLevel,
+		DB:              db,
+		CheckInCooldown: cooldown,
 	}, nil
 }
 
@@ -213,4 +231,45 @@ func parseLogLevel(value string) (slog.Level, error) {
 	default:
 		return 0, fmt.Errorf("%w: %q", errInvalidLogLevel, value)
 	}
+}
+
+func parseCheckInCooldown(value string) (time.Duration, error) {
+	if !isCooldownSyntax(value) {
+		return 0, fmt.Errorf("%w: %q", errInvalidCheckInCooldown, value)
+	}
+
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q", errInvalidCheckInCooldown, value)
+	}
+
+	if duration <= 0 {
+		return 0, fmt.Errorf("%w: %q", errInvalidCheckInCooldown, value)
+	}
+
+	return duration, nil
+}
+
+func isCooldownSyntax(value string) bool {
+	if value == "" {
+		return false
+	}
+
+	digits := 0
+	for _, char := range value {
+		switch {
+		case char >= '0' && char <= '9':
+			digits++
+		case char == 'h' || char == 'm' || char == 's':
+			if digits == 0 {
+				return false
+			}
+
+			digits = 0
+		default:
+			return false
+		}
+	}
+
+	return digits == 0
 }
