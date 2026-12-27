@@ -1,4 +1,4 @@
-package main
+package db
 
 import (
 	"context"
@@ -9,10 +9,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"truscheck/internal/config"
 )
 
-func newDBPool(ctx context.Context, cfg dbConfig) (*pgxpool.Pool, error) {
-	poolConfig, err := newDBPoolConfig(cfg)
+func NewPool(ctx context.Context, cfg config.DBConfig) (*pgxpool.Pool, error) {
+	poolConfig, err := NewPoolConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -30,7 +32,7 @@ func newDBPool(ctx context.Context, cfg dbConfig) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-func newDBPoolConfig(cfg dbConfig) (*pgxpool.Config, error) {
+func NewPoolConfig(cfg config.DBConfig) (*pgxpool.Config, error) {
 	port, err := strconv.ParseUint(cfg.Port, 10, 16)
 	if err != nil {
 		return nil, fmt.Errorf("parse database port: %w", err)
