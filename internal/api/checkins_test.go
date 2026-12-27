@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"truscheck/internal/checkin"
+	"truscheck/internal/config"
 )
 
 const (
@@ -114,7 +115,7 @@ func TestCheckInHandlerSuccess(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			request := newCheckInRequest(`{"status":"`+string(tc.status)+`"}`, "application/json", &testCheckInUserID)
 			request.Header.Set("Authorization", "Bearer "+testCheckInTokenMarker)
@@ -252,7 +253,7 @@ func TestCheckInHandlerRejectsInvalidRequests(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(tc.body, "application/json", &testCheckInUserID))
@@ -299,7 +300,7 @@ func TestCheckInHandlerContentType(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(`{"status":"wearing_underwear"}`, tc.contentType, &testCheckInUserID))
@@ -341,7 +342,7 @@ func TestCheckInHandlerBodyTooLarge(t *testing.T) {
 		CreatedAt: testCheckInCreatedAt,
 	}}
 	var logs bytes.Buffer
-	handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, newCheckInRequest(bigBody, "application/json", &testCheckInUserID))
@@ -382,7 +383,7 @@ func TestCheckInHandlerTrailingJSON(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(tc.body, "application/json", &testCheckInUserID))
@@ -434,7 +435,7 @@ func TestCheckInHandlerRequiresUserFromContext(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(`{"status":"wearing_underwear"}`, "application/json", tc.userID))
@@ -468,7 +469,7 @@ func TestCheckInHandlerRepositoryError(t *testing.T) {
 
 			stub := &stubCheckInCreator{err: tc.err}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(`{"status":"wearing_underwear"}`, "application/json", &testCheckInUserID))
@@ -580,7 +581,7 @@ func TestCheckInHandlerCooldown(t *testing.T) {
 
 				stub := &stubCheckInCreator{err: tc.err}
 				var logs bytes.Buffer
-				handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+				handler := newCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 				body := `{"status":"` + string(status) + `"}`
 				request := newCheckInRequest(body, "application/json", &testCheckInUserID)
@@ -623,7 +624,7 @@ func TestCheckInHandlerCooldown(t *testing.T) {
 func TestCheckInsRouteAuthAndMethod(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	t.Run("valid body without authorization is unauthorized", func(t *testing.T) {
 		t.Parallel()
