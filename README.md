@@ -46,7 +46,7 @@ By default, the server listens on `:5000`.
 
 If an optional variable is not set, its default value is used.
 An explicitly empty value is considered invalid. This applies to every variable above,
-and an empty `DB_PASSWORD` is treated as missing.
+and an empty `DB_PASSWORD` is treated as missing. `CHECKIN_COOLDOWN` (below) is validated the same way at startup.
 
 The application reads `DB_*` variables from the environment only; it does not load `.env`.
 The `.env` file is used by Docker Compose and uses its own `POSTGRES_*` variables.
@@ -64,6 +64,15 @@ go run .
 
 On successful connection the application logs `connected to database` with host, port and database name.
 The password is never logged.
+
+### Check-in cooldown
+
+| Variable | Description | Default value |
+|---|---|---|
+| `CHECKIN_COOLDOWN` | Minimum interval between two check-ins of one user; positive duration in seconds, minutes or hours (`30s`, `15m`, `2h`, composite `1h30m`) | `1h` |
+
+`CHECKIN_COOLDOWN` is read only at startup; restart the application to apply a changed value.
+An invalid value (empty string, `0`, a negative value, a number without a unit, unsupported units such as `ms`, `us`, `ns` or `d`, or any other string) is a configuration error: the application logs `failed to load configuration` and does not start the HTTP server.
 
 ## PostgreSQL
 
@@ -284,6 +293,14 @@ Content-Type: application/json
 
 Creates a new check-in for the authenticated user. Every accepted request inserts a separate row; previous check-ins are never updated or deleted.
 
+Cooldown rules:
+
+- At most one accepted check-in per user per `CHECKIN_COOLDOWN` (default `1h`, see [Check-in cooldown](#check-in-cooldown)), independent of `status`.
+- A check-in is allowed when the user has no check-ins yet or `now >= last created_at + cooldown` (the boundary is allowed).
+- The cooldown is computed from the user's latest check-in only; older rows never reset it.
+- The check and the insert run atomically in one database transaction under a per-user advisory lock with database time (`clock_timestamp()`), so concurrent requests of one user produce exactly one `201` and the rest `429`, while other users are unaffected.
+- A rejected request creates and modifies nothing.
+
 Request rules:
 
 - `Authorization: Bearer <access_token>` is required; missing, malformed, unknown or expired tokens return `401 Unauthorized` with `{"error":"unauthorized"}` from the authentication middleware (see [Bearer token authentication](#bearer-token-authentication)).
@@ -302,9 +319,22 @@ Response fields:
 
 - `id`: UUID v4 generated in Go for the check-in event;
 - `status`: one of the fixed status values above;
-- `created_at`: event time in UTC (RFC3339Nano), set by PostgreSQL `now()`.
+- `created_at`: event time in UTC (RFC3339Nano), set by the database (`clock_timestamp()` inside the check-in transaction).
 
 The response contains no `user_id`; the owner is taken only from the bearer token via `requireAuth` and stored in the request context. The client cannot pass or override `user_id` through the body, query, path or headers. `created_at` is set by the database in UTC and is not accepted from the client. Each accepted mark creates a new immutable row (there is no update or delete API).
+
+When the cooldown is active (`429 Too Many Requests`, `Content-Type: application/json`):
+
+```http
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/json
+Retry-After: 45
+
+{"error":"check-in cooldown active"}
+```
+
+`Retry-After` is an integer number of seconds remaining until the next allowed check-in, rounded up with a minimum of `1`.
+No row is created or modified for a rejected request.
 
 Check-in errors are static JSON `{"error":"..."}` with `Content-Type: application/json`:
 
@@ -314,13 +344,14 @@ Check-in errors are static JSON `{"error":"..."}` with `Content-Type: applicatio
 | Missing, malformed, unknown or expired bearer token | `401 Unauthorized` | `{"error":"unauthorized"}` |
 | Request body larger than 16 KiB | `413 Request Entity Too Large` | `{"error":"request body too large"}` |
 | Missing or non-JSON `Content-Type` | `415 Unsupported Media Type` | `{"error":"unsupported media type"}` |
+| Active check-in cooldown | `429 Too Many Requests` (with `Retry-After`) | `{"error":"check-in cooldown active"}` |
 | Any internal or database failure | `500 Internal Server Error` | `{"error":"internal server error"}` |
 
 The `500` body contains no database or internal error details; the cause is logged server-side only.
 
 `404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in path (for example `GET /api/v1/check-ins`, with `Allow: POST`) remain the standard `ServeMux` plain-text responses, not JSON.
 
-Logging: a successful check-in logs `check-in created` with `check_in_id`, `user_id`, `status` and `created_at` (UTC). Server-side failures log `check-in creation failed` with the error cause. Access tokens, token hashes, passwords and request bodies are never logged; `400`, `401`, `413` and `415` responses are not logged with request values.
+Logging: a successful check-in logs `check-in created` with `check_in_id`, `user_id`, `status` and `created_at` (UTC). Server-side failures log `check-in creation failed` with the error cause. Access tokens, token hashes, passwords, request bodies and cooldown values are never logged; `400`, `401`, `413` and `415` responses are not logged with request values. A `429` cooldown rejection is not logged as `check-in created` and not logged as a server failure.
 
 ## Users schema and model
 
@@ -357,7 +388,7 @@ Only the lowercase hex SHA-256 hash of an access token is stored in `sessions.to
 | `status` | `TEXT` | `NOT NULL`, `CHECK (status IN ('wearing_underwear', 'not_wearing_underwear'))` |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
 
-Index `check_ins_user_id_created_at_idx` on `(user_id, created_at DESC)` supports selecting the latest check-ins for a user (history and current state). Check-ins are immutable events: each accepted mark inserts a new row and there is no update or delete API. The foreign key uses `ON DELETE RESTRICT` so a user who has check-ins cannot be deleted accidentally for the MVP (PostgreSQL `23503`). `created_at` is set by the database and returned in UTC.
+Index `check_ins_user_id_created_at_idx` on `(user_id, created_at DESC)` supports selecting the latest check-ins for a user (history and current state). Check-ins are immutable events: each accepted mark inserts a new row and there is no update or delete API. The foreign key uses `ON DELETE RESTRICT` so a user who has check-ins cannot be deleted accidentally for the MVP (PostgreSQL `23503`). `created_at` is set by the database and returned in UTC; the column default `now()` applies to rows inserted outside the API, while the API writes `clock_timestamp()` inside the check-in transaction so the timestamp is taken after the per-user lock is acquired.
 
 ### Validation rules
 
@@ -367,6 +398,7 @@ Usernames are case-insensitive: surrounding whitespace is trimmed and the value 
 - Password hash: must not be empty or whitespace only.
 - Recovery code hash: must not be empty or whitespace only.
 - Check-in status: exactly `wearing_underwear` or `not_wearing_underwear` (case-sensitive, no trimming).
+- Check-in cooldown (`CHECKIN_COOLDOWN`): positive duration made of `s`, `m` and `h` segments only (e.g. `30s`, `15m`, `2h`, `1h30m`); validated at startup.
 
 ### Repository
 
@@ -385,9 +417,10 @@ Package `internal/session` provides `Create` and `GetByTokenHash` for the `sessi
 
 Package `internal/checkin` provides `Create` for the `check_ins` table with a `context.Context` and parameterized queries; it is the only repository method, since check-ins are immutable.
 
-- Invalid input returns `ErrInvalidUserID` or `ErrInvalidStatus` without querying the database.
-- `Create` generates the UUID v4 in Go, inserts a new row and returns it with `created_at` converted to UTC.
-- Database errors keep their cause (for example `*pgconn.PgError` with code `23503` for an unknown `user_id` or `23514` for a rejected `status`) and never match `ErrInvalidUserID` or `ErrInvalidStatus`.
+- Invalid input returns `ErrInvalidUserID`, `ErrInvalidStatus` or `ErrInvalidCooldown` without querying the database.
+- `Create` takes the cooldown in its parameters, generates the UUID v4 in Go and runs the cooldown check and the insert atomically in one transaction under a per-user advisory lock, using `clock_timestamp()` for both the check and the new row; it returns the created row with `created_at` converted to UTC.
+- When the cooldown is active it returns `*CooldownError` (matching `ErrCooldownActive`, with `RetryAfter` set to the remaining duration) without inserting a row; the rollback releases the transaction and the lock.
+- Database errors keep their cause (for example `*pgconn.PgError` with code `23503` for an unknown `user_id` or `23514` for a rejected `status`), roll the transaction back and never match `ErrInvalidUserID`, `ErrInvalidStatus`, `ErrInvalidCooldown` or `ErrCooldownActive`.
 - Current-state and history endpoints (`GET /api/v1/check-ins/current`, `GET /api/v1/check-ins`) are not implemented yet.
 
 User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), and check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)). Password reset, current-state/history check-in endpoints and other endpoints are not implemented yet.
@@ -459,7 +492,7 @@ go test -v ./internal/session
 go test -v ./internal/checkin
 ```
 
-`internal/auth` covers password validation/hashing/verification, recovery code and access token generation/hashing. `internal/checkin` covers check-in status parsing/validation and the insert-only repository. Registration handler tests, login handler tests, check-in handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
+`internal/auth` covers password validation/hashing/verification, recovery code and access token generation/hashing. `internal/checkin` covers check-in status and cooldown parsing/validation and the check-and-insert repository. Registration handler tests, login handler tests, check-in handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
 
 ```powershell
 go test -run 'TestRegister|TestLogin|TestAuthMiddleware' -v .
@@ -468,10 +501,17 @@ go test -run 'TestLoginIntegration|TestMiddlewareIntegration' -v .
 go test -run 'TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration' -v .
 ```
 
+Check-in cooldown tests (handler unit tests need no database; repository and cooldown integration tests need `TEST_DB_*`):
+
+```powershell
+go test -run 'TestCheckInHandler|TestCheckInCooldown' -v .
+go test -race -run 'TestCheckInCooldown|TestCheckInRepository' -v .
+```
+
 Migration, repository, check-in, registration, login and middleware integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
 
 ```powershell
-go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
+go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration|TestCheckInCooldown|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
 ```
 
 Without `TEST_DB_*`, tests that need a database are skipped.
