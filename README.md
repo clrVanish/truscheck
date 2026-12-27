@@ -1,6 +1,6 @@
 # truscheck
 
-Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication and a PostgreSQL connection pool.
+Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication, authenticated check-in creation and a PostgreSQL connection pool.
 
 ## Requirements
 
@@ -95,7 +95,7 @@ Data is stored in a Docker volume and survives container removal.
 
 ## Database migrations
 
-Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/`. `00001_create_users.sql` creates the `users` table; `00002_users_city_recovery_code.sql` removes the `email` column, adds `city` (default `'Другой'`) and `recovery_code_hash`, and is irreversible for existing users: applying it deletes all existing rows. Rolling `00002` back restores the `email` column and its unique index, but deleted users and their email values cannot be restored. `00003_create_sessions.sql` creates the `sessions` table for login sessions (see [Sessions schema](#sessions-schema)); rolling `00003` back drops all sessions and invalidates all issued access tokens (users must log in again), and dropped sessions cannot be restored. Migrations run only via these explicit commands, never at startup or from HTTP requests:
+Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/`. `00001_create_users.sql` creates the `users` table; `00002_users_city_recovery_code.sql` removes the `email` column, adds `city` (default `'Другой'`) and `recovery_code_hash`, and is irreversible for existing users: applying it deletes all existing rows. Rolling `00002` back restores the `email` column and its unique index, but deleted users and their email values cannot be restored. `00003_create_sessions.sql` creates the `sessions` table for login sessions (see [Sessions schema](#sessions-schema)); rolling `00003` back drops all sessions and invalidates all issued access tokens (users must log in again), and dropped sessions cannot be restored. `00004_create_check_ins.sql` creates the `check_ins` table for authenticated check-ins (see [Check-ins schema](#check-ins-schema)); rolling `00004` back drops the `check_ins` table, permanently deleting all recorded check-in history, which cannot be restored. Migrations run only via these explicit commands, never at startup or from HTTP requests:
 
 ```powershell
 make migrate-up        # apply pending migrations
@@ -253,8 +253,11 @@ Successful login issues an opaque access token:
 Send the token in protected requests:
 
 ```http
-GET /api/v1/example
+POST /api/v1/check-ins
 Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{"status":"wearing_underwear"}
 ```
 
 Authentication middleware (`requireAuth`):
@@ -265,9 +268,59 @@ Authentication middleware (`requireAuth`):
 - returns `500 Internal Server Error` with `{"error":"internal server error"}` on database or internal failure (cause logged server-side only);
 - on success stores the authenticated user ID in the request context for the protected handler; handlers must read the user ID only from that context, never from the request body, query, path or other headers.
 
-`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. No protected endpoint is implemented yet; the middleware is ready for future protected endpoints.
+`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. `POST /api/v1/check-ins` is the protected endpoint: it is wrapped by `requireAuth` and reads the authenticated user ID from the request context (see [Create check-in](#create-check-in)).
 
 MVP limitations: there is no refresh token, logout/revocation API, session rotation or automatic cleanup of expired sessions. An access token stays valid until `expires_at`; expired tokens are rejected on authentication.
+
+### Create check-in
+
+```http
+POST /api/v1/check-ins
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{"status":"wearing_underwear"}
+```
+
+Creates a new check-in for the authenticated user. Every accepted request inserts a separate row; previous check-ins are never updated or deleted.
+
+Request rules:
+
+- `Authorization: Bearer <access_token>` is required; missing, malformed, unknown or expired tokens return `401 Unauthorized` with `{"error":"unauthorized"}` from the authentication middleware (see [Bearer token authentication](#bearer-token-authentication)).
+- `Content-Type: application/json` is required; media type parameters such as `charset=utf-8` are accepted. A missing or different value returns `415 Unsupported Media Type` with `{"error":"unsupported media type"}`.
+- The request body is limited to 16 KiB; a larger body returns `413 Request Entity Too Large` with `{"error":"request body too large"}`.
+- The body must be one JSON object with exactly the string field `status`. Malformed, unknown-field, trailing or wrong-type JSON and missing or invalid values return `400 Bad Request` with `{"error":"invalid request"}`. Unknown fields such as `user_id`, `created_at` or `id` are rejected with `400`; the client cannot set the owner or timestamp.
+- `status` must be exactly `wearing_underwear` or `not_wearing_underwear` (case-sensitive, no trimming); other values, aliases and booleans return `400 Bad Request` with `{"error":"invalid request"}`.
+
+Successful response (`201 Created`, `Content-Type: application/json`):
+
+```json
+{"id":"0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61","status":"wearing_underwear","created_at":"2026-12-27T10:11:12.123456Z"}
+```
+
+Response fields:
+
+- `id`: UUID v4 generated in Go for the check-in event;
+- `status`: one of the fixed status values above;
+- `created_at`: event time in UTC (RFC3339Nano), set by PostgreSQL `now()`.
+
+The response contains no `user_id`; the owner is taken only from the bearer token via `requireAuth` and stored in the request context. The client cannot pass or override `user_id` through the body, query, path or headers. `created_at` is set by the database in UTC and is not accepted from the client. Each accepted mark creates a new immutable row (there is no update or delete API).
+
+Check-in errors are static JSON `{"error":"..."}` with `Content-Type: application/json`:
+
+| Case | Status | Body |
+|---|---|---|
+| Malformed, unknown-field or trailing JSON, missing or invalid `status` | `400 Bad Request` | `{"error":"invalid request"}` |
+| Missing, malformed, unknown or expired bearer token | `401 Unauthorized` | `{"error":"unauthorized"}` |
+| Request body larger than 16 KiB | `413 Request Entity Too Large` | `{"error":"request body too large"}` |
+| Missing or non-JSON `Content-Type` | `415 Unsupported Media Type` | `{"error":"unsupported media type"}` |
+| Any internal or database failure | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in path (for example `GET /api/v1/check-ins`, with `Allow: POST`) remain the standard `ServeMux` plain-text responses, not JSON.
+
+Logging: a successful check-in logs `check-in created` with `check_in_id`, `user_id`, `status` and `created_at` (UTC). Server-side failures log `check-in creation failed` with the error cause. Access tokens, token hashes, passwords and request bodies are never logged; `400`, `401`, `413` and `415` responses are not logged with request values.
 
 ## Users schema and model
 
@@ -295,6 +348,17 @@ Only the Argon2id hashes of the password and recovery code are stored, never the
 
 Only the lowercase hex SHA-256 hash of an access token is stored in `sessions.token_hash`; plaintext tokens are never stored. Each login inserts a new session row, so one user may have several active sessions. Expired sessions remain stored until removed manually or by a future cleanup feature, but tokens for them are rejected by authentication.
 
+### Check-ins schema
+
+| Column | Type | Constraints |
+|---|---|---|
+| `id` | `UUID` | primary key |
+| `user_id` | `UUID` | `NOT NULL`, references `users(id)` with `ON DELETE RESTRICT` |
+| `status` | `TEXT` | `NOT NULL`, `CHECK (status IN ('wearing_underwear', 'not_wearing_underwear'))` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+
+Index `check_ins_user_id_created_at_idx` on `(user_id, created_at DESC)` supports selecting the latest check-ins for a user (history and current state). Check-ins are immutable events: each accepted mark inserts a new row and there is no update or delete API. The foreign key uses `ON DELETE RESTRICT` so a user who has check-ins cannot be deleted accidentally for the MVP (PostgreSQL `23503`). `created_at` is set by the database and returned in UTC.
+
 ### Validation rules
 
 Usernames are case-insensitive: surrounding whitespace is trimmed and the value is lowercased before validation, storage and lookup.
@@ -302,6 +366,7 @@ Usernames are case-insensitive: surrounding whitespace is trimmed and the value 
 - Username: 3-32 characters from `a-z`, `0-9` and `_`.
 - Password hash: must not be empty or whitespace only.
 - Recovery code hash: must not be empty or whitespace only.
+- Check-in status: exactly `wearing_underwear` or `not_wearing_underwear` (case-sensitive, no trimming).
 
 ### Repository
 
@@ -318,7 +383,14 @@ Package `internal/session` provides `Create` and `GetByTokenHash` for the `sessi
 - Other database errors keep their cause (for example `*pgconn.PgError` with codes `23505` for duplicate `token_hash` or `23503` for an unknown `user_id`) and never match `ErrNotFound`.
 - `GetByTokenHash` returns expired sessions as well; expiry is enforced by the authentication middleware.
 
-User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)) and login as `POST /api/v1/auth/login` (see [Login](#login)). Password reset and other user endpoints are not implemented yet.
+Package `internal/checkin` provides `Create` for the `check_ins` table with a `context.Context` and parameterized queries; it is the only repository method, since check-ins are immutable.
+
+- Invalid input returns `ErrInvalidUserID` or `ErrInvalidStatus` without querying the database.
+- `Create` generates the UUID v4 in Go, inserts a new row and returns it with `created_at` converted to UTC.
+- Database errors keep their cause (for example `*pgconn.PgError` with code `23503` for an unknown `user_id` or `23514` for a rejected `status`) and never match `ErrInvalidUserID` or `ErrInvalidStatus`.
+- Current-state and history endpoints (`GET /api/v1/check-ins/current`, `GET /api/v1/check-ins`) are not implemented yet.
+
+User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), and check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)). Password reset, current-state/history check-in endpoints and other endpoints are not implemented yet.
 
 ## Testing
 
@@ -376,7 +448,7 @@ go test -run TestMigrations -v .
 
 Each test uses only `TEST_DB_*`, creates and drops its own temporary database in `t.Cleanup` (even on failure), and writes migrations to a temp directory. Use a dedicated test user/database, not the development database.
 
-### User, auth, session, registration, login and middleware tests
+### User, auth, session, check-in, registration, login and middleware tests
 
 Unit tests need no database:
 
@@ -384,19 +456,22 @@ Unit tests need no database:
 go test -v ./internal/user
 go test -v ./internal/auth
 go test -v ./internal/session
+go test -v ./internal/checkin
 ```
 
-`internal/auth` covers password validation/hashing/verification and recovery code and access token generation/hashing. Registration handler tests, login handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
+`internal/auth` covers password validation/hashing/verification, recovery code and access token generation/hashing. `internal/checkin` covers check-in status parsing/validation and the insert-only repository. Registration handler tests, login handler tests, check-in handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
 
 ```powershell
 go test -run 'TestRegister|TestLogin|TestAuthMiddleware' -v .
+go test -run 'TestCheckInHandler|TestCheckInsRoute' -v .
 go test -run 'TestLoginIntegration|TestMiddlewareIntegration' -v .
+go test -run 'TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration' -v .
 ```
 
-Migration, repository, registration, login and middleware integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
+Migration, repository, check-in, registration, login and middleware integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
 
 ```powershell
-go test -run 'TestUsers|TestSessions|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
+go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
 ```
 
 Without `TEST_DB_*`, tests that need a database are skipped.
