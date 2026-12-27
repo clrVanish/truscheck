@@ -1,10 +1,10 @@
 # truscheck
 
-Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication, authenticated check-in creation, current check-in state and check-in history endpoints, and a PostgreSQL connection pool.
+Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication and logout, rate limiting of the auth endpoints, authenticated check-in creation with cooldown, current check-in state (including the remaining cooldown) and check-in history endpoints, and a PostgreSQL connection pool.
 
 ## Requirements
 
-- Go 1.27.4 or later
+- Go 1.27.5 or later
 - Docker Desktop
 - GNU Make (for migration commands; on Windows, for example, install `ezwinports.make` via winget)
 
@@ -16,13 +16,16 @@ Go backend for Truscheck: HTTP server with a health check endpoint, user registr
 ```powershell
 $env:DB_PASSWORD = "your-password"
 
-go run .
+go run ./cmd/truscheck
 ```
 
 `DB_PASSWORD` is required. Without it the application exits at startup with a configuration error.
 If PostgreSQL is not reachable, the application also exits (connection timeout is 5 seconds).
 
 By default, the server listens on `:5000`.
+
+The HTTP server is started with timeouts: `ReadHeaderTimeout` 5 seconds, `ReadTimeout` 15 seconds,
+`WriteTimeout` 15 seconds and `IdleTimeout` 60 seconds.
 
 ## Environment variables
 
@@ -59,7 +62,7 @@ $env:HTTP_ADDR = "127.0.0.1:8080"
 $env:LOG_LEVEL = "DEBUG"
 $env:DB_PASSWORD = "your-password"
 
-go run .
+go run ./cmd/truscheck
 ```
 
 On successful connection the application logs `connected to database` with host, port and database name.
@@ -73,6 +76,7 @@ The password is never logged.
 
 `CHECKIN_COOLDOWN` is read only at startup; restart the application to apply a changed value.
 An invalid value (empty string, `0`, a negative value, a number without a unit, unsupported units such as `ms`, `us`, `ns` or `d`, or any other string) is a configuration error: the application logs `failed to load configuration` and does not start the HTTP server.
+The configured cooldown is returned to clients by `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and by the `429` `Retry-After` header of `POST /api/v1/check-ins`.
 
 ## PostgreSQL
 
@@ -151,6 +155,10 @@ Unsupported HTTP methods return `405 Method Not Allowed`.
 
 ## API
 
+The HTTP contract is also described in [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.0.3, version 0.2.0); the sections below document the same behaviour in prose.
+
+`POST /api/v1/auth/register` and `POST /api/v1/auth/login` are rate limited per client IP: each endpoint accepts at most 10 requests per minute from one IP. Further requests are rejected before body validation and password hashing with `429 Too Many Requests`, `Content-Type: application/json`, `Retry-After` (integer seconds, at least 1) and body `{"error":"too many requests"}`. Rate-limited requests are not logged. Other endpoints are not rate limited.
+
 ### User registration
 
 ```http
@@ -190,6 +198,7 @@ Registration handler errors are static JSON `{"error":"..."}` with `Content-Type
 | Username already registered (PostgreSQL unique violation `23505`) | `409 Conflict` | `{"error":"username already exists"}` |
 | Request body larger than 16 KiB | `413 Request Entity Too Large` | `{"error":"request body too large"}` |
 | Missing or non-JSON `Content-Type` | `415 Unsupported Media Type` | `{"error":"unsupported media type"}` |
+| Too many requests from the client IP (rate limit: 10 requests per minute) | `429 Too Many Requests` (with `Retry-After`) | `{"error":"too many requests"}` |
 | Any other failure (code generation, hashing, database, timeout) | `500 Internal Server Error` | `{"error":"internal server error"}` |
 
 The `409` body does not name the database constraint. The `500` body contains no database or internal error details; the cause is logged server-side only.
@@ -198,7 +207,7 @@ The `409` body does not name the database constraint. The `500` body contains no
 
 Logging: a successful registration logs `user registered` with `user_id` and `created_at` (UTC). Server-side failures log `user registration failed` with the error cause. Request bodies, passwords, password hashes, recovery codes and recovery code hashes are never logged, and client errors (`400`, `409`, `413`, `415`) are not logged with request values.
 
-Password and recovery code hashing: Argon2id via `golang.org/x/crypto/argon2` with centralized parameters in `internal/auth` (`m=65536` KiB / 64 MiB, `t=3`, `p=2`, random 16-byte salt per value, 32-byte key). Each hash is stored as a PHC string `$argon2id$v=19$m=65536,t=3,p=2$<salt>$<key>` with unpadded base64 salt and key. Only hashes are stored in `users.password_hash` and `users.recovery_code_hash`; plaintext values are never stored. Access tokens are full-entropy random values and are stored only as SHA-256 hashes (see [Bearer token authentication](#bearer-token-authentication)); Argon2id is reserved for low-entropy user secrets.
+Password and recovery code hashing: Argon2id via `golang.org/x/crypto/argon2` with centralized parameters in `internal/auth` (`m=65536` KiB / 64 MiB, `t=3`, `p=2`, random 16-byte salt per value, 32-byte key). Each hash is stored as a PHC string `$argon2id$v=19$m=65536,t=3,p=2$<salt>$<key>` with unpadded base64 salt and key. Only hashes are stored in `users.password_hash` and `users.recovery_code_hash`; plaintext values are never stored. Access tokens are full-entropy random values and are stored only as SHA-256 hashes (see [Bearer token authentication](#bearer-token-authentication)); Argon2id is reserved for low-entropy user secrets. At most 4 Argon2id computations run concurrently process-wide (`internal/auth`), so parallel authentication requests cannot exhaust memory (about 64 MiB per hash) or CPU; registration and password verification queue for a free slot.
 
 Password verification (`auth.VerifyPassword`) checks a password against the stored Argon2id PHC hash: parameters and salt are read from the stored hash, the key is re-derived with `argon2.IDKey`, and the derived and stored keys are compared with constant-time comparison. It is used by login and rejects malformed stored hashes.
 
@@ -223,15 +232,17 @@ Request rules are the same as for registration:
 Successful response (`200 OK`, `Content-Type: application/json`):
 
 ```json
-{"access_token":"<43-character opaque token>","expires_at":"2027-12-27T15:04:05.123456789Z"}
+{"access_token":"<43-character opaque token>","expires_at":"2026-12-28T15:04:05.123456789Z"}
 ```
 
 Response fields:
 
 - `access_token`: opaque bearer token returned once at login; only its hash is stored in the database (see [Bearer token authentication](#bearer-token-authentication));
-- `expires_at`: token expiry time in UTC (RFC3339Nano).
+- `expires_at`: token expiry time in UTC (RFC3339Nano), 24 hours after login.
 
 The response contains no username, password or password hash.
+
+The login endpoint is rate limited per client IP (10 requests per minute; see [API](#api)); excess requests return `429` with `Retry-After` before the body is validated or the password is verified. A successful login issues a 24-hour access token that can be revoked early with `POST /api/v1/auth/logout` (see [Logout](#logout)).
 
 Login errors are static JSON `{"error":"..."}` with `Content-Type: application/json`:
 
@@ -241,6 +252,7 @@ Login errors are static JSON `{"error":"..."}` with `Content-Type: application/j
 | Wrong password or unknown username | `401 Unauthorized` | `{"error":"invalid credentials"}` |
 | Request body larger than 16 KiB | `413 Request Entity Too Large` | `{"error":"request body too large"}` |
 | Missing or non-JSON `Content-Type` | `415 Unsupported Media Type` | `{"error":"unsupported media type"}` |
+| Too many requests from the client IP (rate limit: 10 requests per minute) | `429 Too Many Requests` (with `Retry-After`) | `{"error":"too many requests"}` |
 | Any other failure (database, password verification, token generation, session storage) | `500 Internal Server Error` | `{"error":"internal server error"}` |
 
 Wrong password and unknown username produce the same `401` status and the same body; the response does not reveal whether the username exists. A malformed username or password is rejected with `400` before any lookup.
@@ -256,7 +268,7 @@ Logging: a successful login logs `user logged in` with `user_id` and `expires_at
 Successful login issues an opaque access token:
 
 - the token is generated with `crypto/rand` from 32 random bytes (256 bits of entropy) and encoded as unpadded base64url (43 characters);
-- the default lifetime is 1 year (365 days); the lifetime is a fixed constant in code for the MVP and is not configurable through environment variables;
+- the lifetime is 24 hours from login; it is a fixed constant in code for the MVP and is not configurable through environment variables;
 - only the lowercase hex SHA-256 hash of the token is stored in `sessions.token_hash`; the plaintext token is returned only in the login response and is never stored or logged.
 
 Send the token in protected requests:
@@ -277,9 +289,32 @@ Authentication middleware (`requireAuth`):
 - returns `500 Internal Server Error` with `{"error":"internal server error"}` on database or internal failure (cause logged server-side only);
 - on success stores the authenticated user ID in the request context for the protected handler; handlers must read the user ID only from that context, never from the request body, query, path or other headers.
 
-`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. The protected endpoints are `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)): each is wrapped by `requireAuth` and reads the authenticated user ID only from the request context. `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405 Method Not Allowed` with `Allow: POST` for `GET`.
+`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. The protected endpoints are `POST /api/v1/auth/logout` (see [Logout](#logout)), `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)): each is wrapped by `requireAuth` and reads the authenticated user ID and token hash only from the request context. `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405 Method Not Allowed` with `Allow: POST` for `GET`.
 
-MVP limitations: there is no refresh token, logout/revocation API, session rotation or automatic cleanup of expired sessions. An access token stays valid until `expires_at`; expired tokens are rejected on authentication.
+MVP limitations: there is no refresh token, session rotation or automatic cleanup of expired sessions. The token of the current request can be revoked early with `POST /api/v1/auth/logout`; other sessions of the same user stay valid until their `expires_at` (24 hours after login). Expired and revoked tokens are rejected on authentication.
+
+### Logout
+
+```http
+POST /api/v1/auth/logout
+Authorization: Bearer <access_token>
+```
+
+Revokes the bearer token used for this request by deleting its session row. No request body is expected: the body is ignored and `Content-Type` is not required.
+
+Successful response: `204 No Content` with an empty body and no `Content-Type` header. The revoked token is rejected with `401 Unauthorized` and `{"error":"unauthorized"}` afterwards; other sessions of the same user are not affected.
+
+Error responses:
+
+| Case | Status | Body |
+|---|---|---|
+| Missing, malformed, unknown or expired bearer token | `401 Unauthorized` | `{"error":"unauthorized"}` |
+| Method other than `POST` | `405 Method Not Allowed` (with `Allow: POST`) | ServeMux plain text |
+| Any internal or database failure | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+Logging: a successful logout logs `user logged out` with `user_id`. Server-side failures log `user logout failed` with the error cause. Access tokens, token hashes, passwords and request bodies are never logged; `401` responses are not logged with request values.
 
 ### Create check-in
 
@@ -360,7 +395,7 @@ GET /api/v1/check-ins/current
 Authorization: Bearer <access_token>
 ```
 
-Returns the authenticated user's latest check-in. The endpoint is read-only: it never recomputes, updates or deletes stored check-in rows.
+Returns the authenticated user's latest check-in together with the cooldown state. The endpoint is read-only: it never recomputes, updates or deletes stored check-in rows.
 
 Rules:
 
@@ -369,17 +404,27 @@ Rules:
 - The owner is taken only from the bearer token via `requireAuth` and the request context; the client cannot pass or override `user_id` through the query, headers or body.
 - The latest event is selected by `created_at DESC, id DESC` (deterministic tie-breaker by `id`).
 - `created_at` is returned in UTC as RFC3339Nano with a `Z` suffix.
+- Cooldown fields are computed with database time (`clock_timestamp()`, the same clock as `POST /api/v1/check-ins`) and `CHECKIN_COOLDOWN`:
+  - cooldown active (database now is earlier than `created_at + cooldown`): `next_allowed_at` is `created_at + cooldown` in UTC and `remaining_seconds` is the remaining time rounded up to whole seconds (at least `1`); it agrees within one second with the `Retry-After` of `429`;
+  - cooldown expired (database now is at or after `created_at + cooldown`): `next_allowed_at` is `null` and `remaining_seconds` is `0`, and a new check-in is allowed;
+  - no check-ins: `id`, `status`, `created_at` and `next_allowed_at` are `null` and `remaining_seconds` is `0`.
 
-Successful response (`200 OK`, `Content-Type: application/json`) when the user has at least one check-in:
+Successful response (`200 OK`, `Content-Type: application/json`) when the user has at least one check-in and the cooldown is active:
 
 ```json
-{"id":"0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61","status":"wearing_underwear","created_at":"2026-12-27T10:11:12.123456Z"}
+{"id":"0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61","status":"wearing_underwear","created_at":"2026-12-27T10:11:12.123456Z","next_allowed_at":"2026-12-27T11:11:12.123456Z","remaining_seconds":45}
 ```
 
-When the user has no check-ins, the endpoint returns `200 OK` with the same three keys set to `null` — there is no fictitious initial state:
+When the cooldown has expired, the check-in fields stay and the cooldown fields are cleared:
 
 ```json
-{"id":null,"status":null,"created_at":null}
+{"id":"0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61","status":"wearing_underwear","created_at":"2026-12-27T10:11:12.123456Z","next_allowed_at":null,"remaining_seconds":0}
+```
+
+When the user has no check-ins, the endpoint returns `200 OK` with the check-in fields and `next_allowed_at` set to `null` and `remaining_seconds` set to `0` — there is no fictitious initial state:
+
+```json
+{"id":null,"status":null,"created_at":null,"next_allowed_at":null,"remaining_seconds":0}
 ```
 
 Error responses:
@@ -473,7 +518,7 @@ Only the Argon2id hashes of the password and recovery code are stored, never the
 | `expires_at` | `TIMESTAMPTZ` | `NOT NULL` |
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
 
-Only the lowercase hex SHA-256 hash of an access token is stored in `sessions.token_hash`; plaintext tokens are never stored. Each login inserts a new session row, so one user may have several active sessions. Expired sessions remain stored until removed manually or by a future cleanup feature, but tokens for them are rejected by authentication.
+Only the lowercase hex SHA-256 hash of an access token is stored in `sessions.token_hash`; plaintext tokens are never stored. Each login inserts a new session row, so one user may have several active sessions. Tokens are valid for 24 hours from login; `POST /api/v1/auth/logout` deletes the session row of the current token. Expired sessions remain stored until removed manually or by a future cleanup feature, but tokens for them are rejected by authentication.
 
 ### Check-ins schema
 
@@ -506,12 +551,13 @@ Package `internal/user` provides `Create`, `GetByID` and `GetByUsername`. All of
 - A missing user returns an error matching both `ErrNotFound` and `pgx.ErrNoRows`.
 - Other database errors keep their cause (for example `*pgconn.PgError` with code `23505` for duplicate usernames) and never match `ErrNotFound`.
 
-Package `internal/session` provides `Create` and `GetByTokenHash` for the `sessions` table, also with a `context.Context` and parameterized queries.
+Package `internal/session` provides `Create`, `GetByTokenHash` and `DeleteByTokenHash` for the `sessions` table, also with a `context.Context` and parameterized queries.
 
 - Invalid input returns `ErrInvalidUserID`, `ErrInvalidTokenHash` or `ErrInvalidExpiresAt` without querying the database.
 - A missing session returns an error matching both `ErrNotFound` and `pgx.ErrNoRows`.
 - Other database errors keep their cause (for example `*pgconn.PgError` with codes `23505` for duplicate `token_hash` or `23503` for an unknown `user_id`) and never match `ErrNotFound`.
 - `GetByTokenHash` returns expired sessions as well; expiry is enforced by the authentication middleware.
+- `DeleteByTokenHash` deletes the session row of the given hash; deleting a missing hash succeeds and changes nothing (logout is idempotent at the repository level), and an empty or whitespace-only hash returns `ErrInvalidTokenHash` without querying the database.
 
 Package `internal/checkin` provides `Create`, `Latest` and `ListByUser` for the `check_ins` table with a `context.Context` and parameterized queries; check-ins are immutable, so there are no update or delete methods.
 
@@ -519,12 +565,27 @@ Package `internal/checkin` provides `Create`, `Latest` and `ListByUser` for the 
 - `Create` takes the cooldown in its parameters, generates the UUID v4 in Go and runs the cooldown check and the insert atomically in one transaction under a per-user advisory lock, using `clock_timestamp()` for both the check and the new row; it returns the created row with `created_at` converted to UTC.
 - When the cooldown is active it returns `*CooldownError` (matching `ErrCooldownActive`, with `RetryAfter` set to the remaining duration) without inserting a row; the rollback releases the transaction and the lock.
 - Database errors keep their cause (for example `*pgconn.PgError` with code `23503` for an unknown `user_id` or `23514` for a rejected `status`), roll the transaction back and never match `ErrInvalidUserID`, `ErrInvalidStatus`, `ErrInvalidCooldown` or `ErrCooldownActive`.
-- `Latest` returns the user's latest check-in ordered by `created_at DESC, id DESC`; when the user has no check-ins it returns an error matching both `ErrNotFound` and `pgx.ErrNoRows` (the same not-found contract as `internal/user` and `internal/session`). A nil `user_id` returns `ErrInvalidUserID` without querying the database.
+- `Latest` takes the user id and the cooldown and returns `LatestState{CheckIn, Remaining}`: the user's latest check-in ordered by `created_at DESC, id DESC` plus the remaining cooldown (`0` when the cooldown has expired), computed with database time (`clock_timestamp()`); when the user has no check-ins it returns an error matching both `ErrNotFound` and `pgx.ErrNoRows` (the same not-found contract as `internal/user` and `internal/session`). A nil `user_id` returns `ErrInvalidUserID` and a non-positive cooldown returns `ErrInvalidCooldown` without querying the database (user id is validated first).
 - `ListByUser` takes `ListCheckInsParams{UserID, Limit, Cursor}` and returns a `HistoryPage{Items, NextCursor}`: only the given user's rows ordered `created_at DESC, id DESC`, at most `Limit` items, with `NextCursor` set to the last returned row when more rows exist (the query fetches `Limit+1` rows) and `nil` on the last page. `Items` is never `nil` (an empty slice for no rows), and a given cursor returns strictly older rows through the keyset predicate `(created_at, id) < (cursor.CreatedAt, cursor.ID)`.
 - `ListByUser` accepts `Limit` in `1..MaxHistoryLimit` (`DefaultHistoryLimit` = 20, `MaxHistoryLimit` = 100) and a cursor with a non-zero `CreatedAt` and a non-nil `ID`; invalid input returns `ErrInvalidUserID`, `ErrInvalidLimit` or `ErrInvalidCursor` without querying the database.
 - `Latest` and `ListByUser` are read-only parameterized `SELECT`s (no transaction, lock or write); `created_at` is returned in UTC.
 
-User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), current check-in state as `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and check-in history as `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)). Password reset and other endpoints are not implemented yet.
+User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), logout as `POST /api/v1/auth/logout` (see [Logout](#logout)), check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), current check-in state as `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and check-in history as `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)). Password reset and other endpoints are not implemented yet.
+
+## Project layout
+
+```text
+cmd/truscheck/       entry point: main, HTTP server lifecycle, shutdown, JSON logger
+internal/config/     environment configuration
+internal/api/        HTTP routes, handlers, middleware, rate limiting, JSON helpers
+internal/auth/       Argon2id hashing/verification, recovery codes, access tokens
+internal/user/       user model and repository
+internal/session/    session model and repository
+internal/checkin/    check-in model and repository
+internal/db/         PostgreSQL pool and goose migrations (internal/db/migrations)
+internal/db/dbtest/  shared PostgreSQL integration-test helpers
+docs/openapi.yaml    OpenAPI specification
+```
 
 ## Testing
 
@@ -552,23 +613,15 @@ Check formatting:
 gofmt -l .
 ```
 
-### Integration test with a real database
-
-`TestNewDBPool` is skipped unless all of these variables are set:
+Check dependencies for known vulnerabilities:
 
 ```powershell
-$env:TEST_DB_HOST = "localhost"
-$env:TEST_DB_PORT = "5432"
-$env:TEST_DB_NAME = "truscheck"
-$env:TEST_DB_USER = "truscheck"
-$env:TEST_DB_PASSWORD = "your-password"
-
-go test -run TestNewDBPool$ -v .
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 ```
 
-### Migration integration tests
+### Integration tests with a real database
 
-`migrations_test.go` tests clean apply, idempotent re-run, rollback, error propagation, and transaction rollback. Skipped unless `TEST_DB_*` are set; `TEST_DB_USER` needs `CREATEDB`:
+`internal/db/dbtest` provides the shared helpers for PostgreSQL integration tests: it reads `TEST_DB_*`, skips the test when any variable is missing, creates a unique throwaway database (`truscheck_migrations_test_<hex>`) per test and drops it `WITH (FORCE)` in `t.Cleanup` (even on failure). Migrations are applied from `internal/db/migrations`. `TEST_DB_USER` needs `CREATEDB`:
 
 ```powershell
 $env:TEST_DB_HOST = "localhost"
@@ -577,50 +630,44 @@ $env:TEST_DB_NAME = "truscheck_test"
 $env:TEST_DB_USER = "truscheck_test"
 $env:TEST_DB_PASSWORD = "your-test-password"
 
-go test -run TestMigrations -v .
+go test -run TestNewDBPool$ -v ./internal/db
+go test -run TestMigrations -v ./internal/db
 ```
 
-Each test uses only `TEST_DB_*`, creates and drops its own temporary database in `t.Cleanup` (even on failure), and writes migrations to a temp directory. Use a dedicated test user/database, not the development database.
+Use a dedicated test user/database, not the development database; integration tests create only their own throwaway databases. Integration tests use a per-test timeout of 30 seconds.
 
-### User, auth, session, check-in, registration, login and middleware tests
+### Package tests
 
-Unit tests need no database:
+Package tests can be run without a database; the PostgreSQL integration tests inside these packages are skipped unless `TEST_DB_*` are set (see the database-backed commands below):
 
 ```powershell
-go test -v ./internal/user
+go test -v ./cmd/truscheck
+go test -v ./internal/config
 go test -v ./internal/auth
+go test -v ./internal/user
 go test -v ./internal/session
 go test -v ./internal/checkin
+go test -v ./internal/db
+go test -v ./internal/api
 ```
 
-`internal/auth` covers password validation/hashing/verification, recovery code and access token generation/hashing. `internal/checkin` covers check-in status, cooldown and history limit/cursor validation and the check-in repository. Registration handler tests, login handler tests, check-in handler tests, check-in read handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
+`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger. `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout and check-in endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set.
+
+Database-backed tests (skipped without `TEST_DB_*`):
 
 ```powershell
-go test -run 'TestRegister|TestLogin|TestAuthMiddleware' -v .
-go test -run 'TestCheckInHandler|TestCheckInsRoute' -v .
-go test -run 'TestLoginIntegration|TestMiddlewareIntegration' -v .
-go test -run 'TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration' -v .
+# PostgreSQL integration tests of the HTTP endpoints (registration, login, logout, middleware, check-ins, cooldown, reads)
+go test -run 'TestRegisterIntegration|TestLoginIntegration|TestLogoutIntegration|TestMiddlewareIntegration|TestCheckInsIntegration|TestCheckInCooldown|TestCheckInsReadIntegration' -v ./internal/api
+
+# Migrations, pool and repository integration tests
+go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestMigrations|TestNewDBPool' -v ./internal/db
+go test -run 'TestUserRepository' -v ./internal/user
+go test -run 'TestSessionRepository' -v ./internal/session
+go test -run 'TestCheckInRepository' -v ./internal/checkin
+
+# Run everything with the test database configured, including race detection
+go test -count=1 ./...
+go test -race -count=1 ./...
 ```
 
-Check-in cooldown tests (handler unit tests need no database; repository and cooldown integration tests need `TEST_DB_*`):
-
-```powershell
-go test -run 'TestCheckInHandler|TestCheckInCooldown' -v .
-go test -race -run 'TestCheckInCooldown|TestCheckInRepository' -v .
-```
-
-Current check-in state and history tests (handler, cursor and query unit tests need no database; repository read and endpoint integration tests need `TEST_DB_*`):
-
-```powershell
-go test -run 'TestCurrentCheckIn|TestCheckInHistory|TestCheckInCursor|TestParseHistoryLimit|TestParseCheckInHistoryQuery' -v .
-go test -run 'TestCheckInRepositoryLatest|TestCheckInRepositoryListByUser|TestCheckInsReadIntegration' -v .
-go test -race -run 'TestCheckInsReadIntegration' -v .
-```
-
-Migration, repository, check-in, registration, login and middleware integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
-
-```powershell
-go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration|TestCheckInCooldown|TestCheckInsReadIntegration|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
-```
-
-Without `TEST_DB_*`, tests that need a database are skipped.
+Without `TEST_DB_*`, tests that need a database are skipped (`go test -v ./...` shows `--- SKIP`).
