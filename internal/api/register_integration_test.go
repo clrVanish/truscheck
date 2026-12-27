@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -11,18 +11,21 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"truscheck/internal/config"
+	"truscheck/internal/db/dbtest"
 )
 
 func TestRegisterIntegrationSuccess(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
 
-	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const (
 		rawPassword  = "  Integr4t10n Pass  "
@@ -141,11 +144,11 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 		passwordMark, trimmedPass, rawPassword, persistedPasswordHash, persistedRecoveryHash,
 		"password_hash", "password", "recovery_code_hash")
 
-	if got := countUsersRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountUsersRows(t, ctx, db); got != 1 {
 		t.Errorf("users row count = %d, want 1", got)
 	}
 
-	if !migrationTableExists(t, db, "users") {
+	if !dbtest.TableExists(t, db, "users") {
 		t.Error("users table missing after registration")
 	}
 
@@ -180,15 +183,15 @@ func TestRegisterIntegrationSuccess(t *testing.T) {
 }
 
 func TestRegisterIntegrationConflict(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
 
-	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	baseBody := `{"username":"Alice_01","password":"  BaseP4ssword  "}`
 	baseResponse := httptest.NewRecorder()
@@ -242,7 +245,7 @@ func TestRegisterIntegrationConflict(t *testing.T) {
 
 			conflictBodies = append(conflictBodies, strings.TrimSpace(response.Body.String()))
 
-			if got := countUsersRows(t, ctx, db); got != 1 {
+			if got := dbtest.CountUsersRows(t, ctx, db); got != 1 {
 				t.Errorf("users row count = %d, want 1", got)
 			}
 		})
@@ -265,15 +268,15 @@ func TestRegisterIntegrationConflict(t *testing.T) {
 }
 
 func TestRegisterIntegrationDatabaseFailure(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
 
-	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	pool.Close()
 
@@ -317,7 +320,7 @@ func TestRegisterIntegrationDatabaseFailure(t *testing.T) {
 
 	assertNoSecretLeaks(t, logs.String(), passwordMarker, "fail_user", "password_hash", "recovery_code_hash", "recovery_code")
 
-	if got := countUsersRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountUsersRows(t, ctx, db); got != 0 {
 		t.Errorf("users row count = %d, want 0", got)
 	}
 }
