@@ -53,6 +53,12 @@ type CreateCheckInParams struct {
 	Cooldown time.Duration
 }
 
+// LatestState is the latest check-in of a user plus the remaining cooldown.
+type LatestState struct {
+	CheckIn   CheckIn
+	Remaining time.Duration // 0 when the cooldown is not active
+}
+
 type HistoryCursor struct {
 	CreatedAt time.Time
 	ID        uuid.UUID
@@ -88,7 +94,19 @@ func validateCreateParams(params CreateCheckInParams) error {
 		return err
 	}
 
-	if params.Cooldown <= 0 {
+	return validateCooldown(params.Cooldown)
+}
+
+func validateLatestParams(userID uuid.UUID, cooldown time.Duration) error {
+	if err := validateUserID(userID); err != nil {
+		return err
+	}
+
+	return validateCooldown(cooldown)
+}
+
+func validateCooldown(cooldown time.Duration) error {
+	if cooldown <= 0 {
 		return fmt.Errorf("%w: must be positive", ErrInvalidCooldown)
 	}
 
