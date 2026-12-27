@@ -1,4 +1,4 @@
-package main
+package user_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"truscheck/internal/db/dbtest"
 	"truscheck/internal/user"
 )
 
@@ -18,11 +19,11 @@ type userLookup struct {
 }
 
 func TestUserRepositoryLookup(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	_, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	_, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
 	alice := createLookupUser(t, ctx, repo, "alice", "recovery-hash-alice")
@@ -57,11 +58,11 @@ func TestUserRepositoryLookup(t *testing.T) {
 }
 
 func TestUserRepositoryLookupNotFound(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	_, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	_, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
 	createLookupUser(t, ctx, repo, "alice", "recovery-hash-alice")
@@ -114,11 +115,11 @@ func TestUserRepositoryLookupRejectsInvalidInput(t *testing.T) {
 }
 
 func TestUserRepositoryLookupDBError(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	_, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	_, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
 	canceledCtx, cancel := context.WithCancel(ctx)
