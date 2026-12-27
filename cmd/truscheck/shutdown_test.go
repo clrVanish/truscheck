@@ -10,7 +10,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"truscheck/internal/api"
+	"truscheck/internal/config"
 )
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 func TestRunServerShutdown(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -19,7 +26,7 @@ func TestRunServerShutdown(t *testing.T) {
 	}
 
 	server := &http.Server{
-		Handler: newHandler(nil, defaultCheckInCooldown, discardLogger()),
+		Handler: api.NewHandler(nil, config.DefaultCheckInCooldown, discardLogger()),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -36,7 +43,7 @@ func TestRunServerShutdown(t *testing.T) {
 		Timeout: time.Second,
 	}
 
-	resp, err := client.Get("http://" + listener.Addr().String() + healthPath)
+	resp, err := client.Get("http://" + listener.Addr().String() + "/health")
 	if err != nil {
 		t.Fatalf("server did not start: %v", err)
 	}
@@ -171,7 +178,7 @@ func TestRunServerLogsShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	server := &http.Server{Handler: newHandler(nil, defaultCheckInCooldown, discardLogger())}
+	server := &http.Server{Handler: api.NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -181,7 +188,7 @@ func TestRunServerLogsShutdown(t *testing.T) {
 	}()
 
 	client := &http.Client{Timeout: time.Second}
-	resp, err := client.Get("http://" + listener.Addr().String() + healthPath)
+	resp, err := client.Get("http://" + listener.Addr().String() + "/health")
 	if err != nil {
 		t.Fatal(err)
 	}
