@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	registerPath         = "/api/v1/auth/register"
-	maxRegisterBodyBytes = 16 << 10
-	registerDBTimeout    = 5 * time.Second
+	registerPath     = "/api/v1/auth/register"
+	maxJSONBodyBytes = 16 << 10
+	requestDBTimeout = 5 * time.Second
 )
 
 const (
@@ -81,11 +81,11 @@ func (h *registerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxRegisterBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 
 	var req registerRequest
 
-	if err := decodeRegisterRequest(r, &req); err != nil {
+	if err := decodeJSONRequest(r, &req); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
@@ -119,7 +119,7 @@ func (h *registerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), registerDBTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), requestDBTimeout)
 	defer cancel()
 
 	created, err := h.users.Create(ctx, user.CreateUserParams{
@@ -177,7 +177,7 @@ func isJSONContentType(header string) bool {
 	return mediaType == "application/json"
 }
 
-func decodeRegisterRequest(r *http.Request, dst *registerRequest) error {
+func decodeJSONRequest(r *http.Request, dst any) error {
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 
