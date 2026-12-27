@@ -1,16 +1,15 @@
-package main
+package user_test
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 
+	"truscheck/internal/db/dbtest"
 	"truscheck/internal/user"
 )
 
@@ -20,11 +19,11 @@ const (
 )
 
 func TestUserRepositoryCreate(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
 	before := time.Now().UTC()
@@ -98,10 +97,10 @@ func TestUserRepositoryCreate(t *testing.T) {
 		t.Errorf("persisted created_at = %v, want %v", persistedCreatedAt, created.CreatedAt)
 	}
 
-	if !migrationTableExists(t, db, "users") {
+	if !dbtest.TableExists(t, db, "users") {
 		t.Error("users table no longer exists after inserting injection-looking password hash")
 	}
-	if got := countUsersRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountUsersRows(t, ctx, db); got != 1 {
 		t.Errorf("users row count = %d, want 1", got)
 	}
 }
@@ -157,11 +156,11 @@ func TestUserRepositoryCreateRejectsInvalidInput(t *testing.T) {
 }
 
 func TestUserRepositoryCreateValidation(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
 	tests := []struct {
@@ -205,7 +204,7 @@ func TestUserRepositoryCreateValidation(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("Create() error = %v, want errors.Is(_, %v)", err, tc.wantErr)
 			}
-			if got := countUsersRows(t, ctx, db); got != 0 {
+			if got := dbtest.CountUsersRows(t, ctx, db); got != 0 {
 				t.Errorf("users row count = %d, want 0", got)
 			}
 		})
@@ -213,11 +212,11 @@ func TestUserRepositoryCreateValidation(t *testing.T) {
 }
 
 func TestUserRepositoryCreateCanceledContext(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
 	canceledCtx, cancel := context.WithCancel(ctx)
@@ -237,17 +236,17 @@ func TestUserRepositoryCreateCanceledContext(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Create() error = %v, want errors.Is(_, context.Canceled)", err)
 	}
-	if got := countUsersRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountUsersRows(t, ctx, db); got != 0 {
 		t.Errorf("users row count = %d, want 0", got)
 	}
 }
 
 func TestUserRepositoryCreateDuplicate(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 	repo := user.NewRepository(pool)
 
 	if _, err := repo.Create(ctx, user.CreateUserParams{
@@ -289,45 +288,9 @@ func TestUserRepositoryCreateDuplicate(t *testing.T) {
 			if pgErr.ConstraintName != tc.wantConstraint {
 				t.Errorf("PostgreSQL constraint name = %q, want %q", pgErr.ConstraintName, tc.wantConstraint)
 			}
-			if got := countUsersRows(t, ctx, db); got != 1 {
+			if got := dbtest.CountUsersRows(t, ctx, db); got != 1 {
 				t.Errorf("users row count = %d, want 1", got)
 			}
 		})
 	}
-}
-
-func newRepositoryTestEnv(t *testing.T, ctx context.Context, cfg dbConfig) (*sql.DB, *pgxpool.Pool) {
-	t.Helper()
-
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
-	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("apply migrations: %v", err)
-	}
-
-	var dbName string
-	if err := db.QueryRowContext(ctx, "SELECT current_database()").Scan(&dbName); err != nil {
-		t.Fatalf("query current database: %v", err)
-	}
-
-	pool, err := pgxpool.New(ctx, migrationTestDSN(cfg, dbName))
-	if err != nil {
-		t.Fatalf("open pgxpool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	if err := pool.Ping(ctx); err != nil {
-		t.Fatalf("ping pgxpool: %v", err)
-	}
-
-	return db, pool
-}
-
-func countUsersRows(t *testing.T, ctx context.Context, db *sql.DB) int {
-	t.Helper()
-
-	var count int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
-		t.Fatalf("count users rows: %v", err)
-	}
-	return count
 }
