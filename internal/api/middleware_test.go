@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"truscheck/internal/auth"
+	"truscheck/internal/config"
 	"truscheck/internal/session"
 )
 
@@ -137,7 +139,7 @@ func TestAuthMiddlewareAcceptsValidToken(t *testing.T) {
 			recorder := &protectedRecorder{}
 			var logs bytes.Buffer
 
-			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, NewLogger(slog.LevelInfo, &logs), recorder.handler())
+			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, newTestLogger(slog.LevelInfo, &logs), recorder.handler())
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newMiddlewareTestRequest(http.MethodGet, "/protected", header))
@@ -190,7 +192,7 @@ func TestAuthMiddlewareRejectsMissingOrMalformedAuthorization(t *testing.T) {
 			recorder := &protectedRecorder{}
 			var logs bytes.Buffer
 
-			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, NewLogger(slog.LevelInfo, &logs), recorder.handler())
+			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, newTestLogger(slog.LevelInfo, &logs), recorder.handler())
 			request := httptest.NewRequest(http.MethodGet, "/protected", nil)
 			for _, header := range tc.headers {
 				request.Header.Add("Authorization", header)
@@ -240,7 +242,7 @@ func TestAuthMiddlewareRejectsExpiredToken(t *testing.T) {
 			recorder := &protectedRecorder{}
 			var logs bytes.Buffer
 
-			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, NewLogger(slog.LevelInfo, &logs), recorder.handler())
+			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, newTestLogger(slog.LevelInfo, &logs), recorder.handler())
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newMiddlewareTestRequest(http.MethodGet, "/protected", "Bearer "+testToken))
@@ -277,7 +279,7 @@ func TestAuthMiddlewareRejectsUnknownToken(t *testing.T) {
 	recorder := &protectedRecorder{}
 	var logs bytes.Buffer
 
-	handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, NewLogger(slog.LevelInfo, &logs), recorder.handler())
+	handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, newTestLogger(slog.LevelInfo, &logs), recorder.handler())
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newMiddlewareTestRequest(http.MethodGet, "/protected", "Bearer "+testToken))
@@ -320,7 +322,7 @@ func TestAuthMiddlewareHandlesLookupError(t *testing.T) {
 			recorder := &protectedRecorder{}
 			var logs bytes.Buffer
 
-			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, NewLogger(slog.LevelInfo, &logs), recorder.handler())
+			handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, newTestLogger(slog.LevelInfo, &logs), recorder.handler())
 			response := httptest.NewRecorder()
 
 			handler.ServeHTTP(response, newMiddlewareTestRequest(http.MethodGet, "/protected", "Bearer "+testToken))
@@ -362,7 +364,7 @@ func TestAuthMiddlewareRejectsNilUserID(t *testing.T) {
 	recorder := &protectedRecorder{}
 	var logs bytes.Buffer
 
-	handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, NewLogger(slog.LevelInfo, &logs), recorder.handler())
+	handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, newTestLogger(slog.LevelInfo, &logs), recorder.handler())
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, newMiddlewareTestRequest(http.MethodGet, "/protected", "Bearer "+testToken))
@@ -394,7 +396,7 @@ func TestUserIDFromContextAbsent(t *testing.T) {
 func TestPublicRoutesDoNotRequireAuthorization(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	t.Run("health", func(t *testing.T) {
 		t.Parallel()
@@ -430,4 +432,227 @@ func TestPublicRoutesDoNotRequireAuthorization(t *testing.T) {
 			t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusBadRequest, response.Body.String())
 		}
 	})
+}
+
+func TestRateLimiterAllowAndWindow(t *testing.T) {
+	t.Parallel()
+
+	now := fixedLoginNow
+	limiter := newRateLimiter(2, time.Minute, func() time.Time { return now })
+
+	for i := 0; i < 2; i++ {
+		allowed, retryAfter := limiter.allow("1.2.3.4")
+		if !allowed || retryAfter != 0 {
+			t.Fatalf("allow #%d = (%v, %v), want (true, 0)", i+1, allowed, retryAfter)
+		}
+	}
+
+	allowed, retryAfter := limiter.allow("1.2.3.4")
+	if allowed || retryAfter != time.Minute {
+		t.Fatalf("third allow = (%v, %v), want (false, %v)", allowed, retryAfter, time.Minute)
+	}
+
+	now = now.Add(59 * time.Second)
+	allowed, retryAfter = limiter.allow("1.2.3.4")
+	if allowed || retryAfter != time.Second {
+		t.Fatalf("allow after 59s = (%v, %v), want (false, %v)", allowed, retryAfter, time.Second)
+	}
+
+	now = now.Add(time.Second)
+	allowed, retryAfter = limiter.allow("1.2.3.4")
+	if !allowed || retryAfter != 0 {
+		t.Fatalf("allow after 60s = (%v, %v), want (true, 0)", allowed, retryAfter)
+	}
+
+	if allowed, _ := limiter.allow("5.6.7.8"); !allowed {
+		t.Error("allow(other key) = false, want true")
+	}
+}
+
+func TestRateLimiterPurgesExpiredEntries(t *testing.T) {
+	t.Parallel()
+
+	now := fixedLoginNow
+	limiter := newRateLimiter(1, time.Minute, func() time.Time { return now })
+
+	for i := 0; i < rateLimitMaxEntries; i++ {
+		key := fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+		if allowed, _ := limiter.allow(key); !allowed {
+			t.Fatalf("allow(%q) = false, want true", key)
+		}
+	}
+
+	now = now.Add(time.Minute)
+
+	if allowed, _ := limiter.allow("new-key"); !allowed {
+		t.Fatal("allow(new-key) after window = false, want true")
+	}
+
+	if len(limiter.entries) != 1 {
+		t.Errorf("entries = %d, want 1 (expired entries purged)", len(limiter.entries))
+	}
+
+	now = now.Add(time.Minute)
+
+	for i := 0; i < rateLimitMaxEntries; i++ {
+		key := fmt.Sprintf("10.1.%d.%d", i/256, i%256)
+		if allowed, _ := limiter.allow(key); !allowed {
+			t.Fatalf("allow(%q) = false, want true", key)
+		}
+	}
+
+	allowed, retryAfter := limiter.allow("overflow-key")
+	if allowed || retryAfter != time.Minute {
+		t.Fatalf("allow(overflow-key) = (%v, %v), want (false, %v)", allowed, retryAfter, time.Minute)
+	}
+
+	if len(limiter.entries) != rateLimitMaxEntries {
+		t.Errorf("entries = %d, want %d", len(limiter.entries), rateLimitMaxEntries)
+	}
+}
+
+func TestRateLimitMiddleware(t *testing.T) {
+	t.Parallel()
+
+	now := fixedLoginNow
+	limiter := newRateLimiter(1, time.Minute, func() time.Time { return now })
+
+	nextCalls := 0
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nextCalls++
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	handler := rateLimit(limiter, next)
+
+	allowed := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	allowed.RemoteAddr = "1.2.3.4:1111"
+	allowedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(allowedResponse, allowed)
+
+	if allowedResponse.Code != http.StatusNoContent {
+		t.Fatalf("allowed status = %d, want %d", allowedResponse.Code, http.StatusNoContent)
+	}
+	if nextCalls != 1 {
+		t.Fatalf("next calls = %d, want 1", nextCalls)
+	}
+
+	denied := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	denied.RemoteAddr = "1.2.3.4:2222"
+	deniedResponse := httptest.NewRecorder()
+	handler.ServeHTTP(deniedResponse, denied)
+
+	assertMiddlewareJSONError(t, deniedResponse, http.StatusTooManyRequests, "too many requests")
+	if nextCalls != 1 {
+		t.Errorf("next calls after denial = %d, want 1", nextCalls)
+	}
+
+	retryAfter := deniedResponse.Header().Get("Retry-After")
+	if seconds, err := strconv.Atoi(retryAfter); err != nil || seconds != 60 {
+		t.Errorf("Retry-After = %q, want 60", retryAfter)
+	}
+}
+
+func TestClientIP(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		remoteAddr string
+		want       string
+	}{
+		{name: "ipv4 with port", remoteAddr: "1.2.3.4:5678", want: "1.2.3.4"},
+		{name: "ipv6 with port", remoteAddr: "[::1]:443", want: "::1"},
+		{name: "no port", remoteAddr: "1.2.3.4", want: "1.2.3.4"},
+		{name: "empty", remoteAddr: "", want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			request := httptest.NewRequest(http.MethodPost, "/", nil)
+			request.RemoteAddr = tc.remoteAddr
+
+			if got := clientIP(request); got != tc.want {
+				t.Errorf("clientIP(%q) = %q, want %q", tc.remoteAddr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTokenHashFromContextAbsent(t *testing.T) {
+	t.Parallel()
+
+	if hash, ok := tokenHashFromContext(context.Background()); ok || hash != "" {
+		t.Errorf("tokenHashFromContext(Background) = (%q, %v), want (\"\", false)", hash, ok)
+	}
+
+	emptyCtx := context.WithValue(context.Background(), tokenHashContextKey{}, "")
+	if hash, ok := tokenHashFromContext(emptyCtx); ok || hash != "" {
+		t.Errorf("tokenHashFromContext(empty) = (%q, %v), want (\"\", false)", hash, ok)
+	}
+
+	wrongTypeCtx := context.WithValue(context.Background(), tokenHashContextKey{}, 42)
+	if hash, ok := tokenHashFromContext(wrongTypeCtx); ok || hash != "" {
+		t.Errorf("tokenHashFromContext(wrong type) = (%q, %v), want (\"\", false)", hash, ok)
+	}
+}
+
+func TestAuthMiddlewareStoresTokenHash(t *testing.T) {
+	t.Parallel()
+
+	const testToken = "middleware-token-hash-value-1234567890"
+
+	userID := uuid.MustParse("6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60")
+	lookup := &stubSessionLookup{session: session.Session{
+		UserID:    userID,
+		TokenHash: auth.HashToken(testToken),
+		ExpiresAt: fixedLoginNow.Add(time.Hour),
+		CreatedAt: fixedLoginNow,
+	}}
+
+	var (
+		calls        int
+		gotUserID    uuid.UUID
+		gotUserOK    bool
+		gotTokenHash string
+		gotHashOK    bool
+	)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		gotUserID, gotUserOK = userIDFromContext(r.Context())
+		gotTokenHash, gotHashOK = tokenHashFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	handler := requireAuth(lookup, func() time.Time { return fixedLoginNow }, discardLogger(), next)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, newMiddlewareTestRequest(http.MethodPost, "/protected", "Bearer "+testToken))
+
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusNoContent, response.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("next calls = %d, want 1", calls)
+	}
+	if !gotUserOK || gotUserID != userID {
+		t.Errorf("handler user ID = (%v, %v), want (%v, true)", gotUserID, gotUserOK, userID)
+	}
+	if !gotHashOK || gotTokenHash != auth.HashToken(testToken) {
+		t.Errorf("handler token hash = (%q, %v), want (%q, true)", gotTokenHash, gotHashOK, auth.HashToken(testToken))
+	}
+	if gotTokenHash == testToken {
+		t.Error("context token hash equals the plaintext token")
+	}
+
+	rejected := httptest.NewRecorder()
+	handler.ServeHTTP(rejected, newMiddlewareTestRequest(http.MethodPost, "/protected", ""))
+
+	if rejected.Code != http.StatusUnauthorized {
+		t.Fatalf("rejected status = %d, want %d", rejected.Code, http.StatusUnauthorized)
+	}
+	if calls != 1 {
+		t.Errorf("next calls after rejection = %d, want 1", calls)
+	}
 }
