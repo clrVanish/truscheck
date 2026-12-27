@@ -1,12 +1,9 @@
-package main
+package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"time"
 
@@ -16,21 +13,9 @@ import (
 	"truscheck/internal/user"
 )
 
-const (
-	registerPath     = "/api/v1/auth/register"
-	maxJSONBodyBytes = 16 << 10
-	requestDBTimeout = 5 * time.Second
-)
+const registerPath = "/api/v1/auth/register"
 
-const (
-	msgInvalidRequest       = "invalid request"
-	msgUnsupportedMediaType = "unsupported media type"
-	msgRequestBodyTooLarge  = "request body too large"
-	msgUserAlreadyExists    = "username already exists"
-	msgInternalServerError  = "internal server error"
-)
-
-var errTrailingJSON = errors.New("unexpected trailing JSON content")
+const msgUserAlreadyExists = "username already exists"
 
 type registerRequest struct {
 	Username string `json:"username"`
@@ -43,10 +28,6 @@ type registerResponse struct {
 	City         string    `json:"city"`
 	CreatedAt    time.Time `json:"created_at"`
 	RecoveryCode string    `json:"recovery_code"`
-}
-
-type errorResponse struct {
-	Error string `json:"error"`
 }
 
 type userCreator interface {
@@ -166,53 +147,4 @@ func (h *registerHandler) writeCreateError(w http.ResponseWriter, err error) {
 func (h *registerHandler) writeServerError(w http.ResponseWriter, err error) {
 	h.logger.Error("user registration failed", "error", err)
 	writeError(w, http.StatusInternalServerError, msgInternalServerError)
-}
-
-func isJSONContentType(header string) bool {
-	mediaType, _, err := mime.ParseMediaType(header)
-	if err != nil {
-		return false
-	}
-
-	return mediaType == "application/json"
-}
-
-func decodeJSONRequest(r *http.Request, dst any) error {
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-
-	if err := decoder.Decode(dst); err != nil {
-		return err
-	}
-
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errTrailingJSON
-		}
-
-		return err
-	}
-
-	return nil
-}
-
-func writeDecodeError(w http.ResponseWriter, err error) {
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		writeError(w, http.StatusRequestEntityTooLarge, msgRequestBodyTooLarge)
-		return
-	}
-
-	writeError(w, http.StatusBadRequest, msgInvalidRequest)
-}
-
-func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, errorResponse{Error: message})
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-
-	_ = json.NewEncoder(w).Encode(payload)
 }
