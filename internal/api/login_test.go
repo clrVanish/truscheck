@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"truscheck/internal/auth"
+	"truscheck/internal/config"
 	"truscheck/internal/session"
 	"truscheck/internal/user"
 )
@@ -154,7 +156,7 @@ func (s *loginStubs) handler() http.Handler {
 		s.hasher.hashToken,
 		s.verifier.verify,
 		func() time.Time { return fixedLoginNow },
-		NewLogger(slog.LevelInfo, &s.logs),
+		newTestLogger(slog.LevelInfo, &s.logs),
 	)
 }
 
@@ -630,7 +632,7 @@ func TestLoginHandlerInternalErrors(t *testing.T) {
 func TestLoginRouteMethodAndNotFound(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	t.Run("method not allowed", func(t *testing.T) {
 		t.Parallel()
@@ -685,5 +687,47 @@ func TestDummyPasswordHashIsValid(t *testing.T) {
 	}
 	if matched {
 		t.Fatal("VerifyPassword(wrong-password-marker, dummyPasswordHash) = true, want false")
+	}
+}
+
+func TestLoginRouteRateLimited(t *testing.T) {
+	t.Parallel()
+
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
+
+	validBody := `{"username":"alice_1","password":"` + testLoginPassword + `"}`
+
+	for i := 0; i < authRateLimitRequests; i++ {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, newLoginRequest(validBody, ""))
+
+		if response.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("request #%d status = %d, want %d; body = %s", i+1, response.Code, http.StatusUnsupportedMediaType, response.Body.String())
+		}
+	}
+
+	limited := httptest.NewRecorder()
+	handler.ServeHTTP(limited, newLoginRequest(validBody, "application/json"))
+
+	assertMiddlewareJSONError(t, limited, http.StatusTooManyRequests, "too many requests")
+
+	retryAfter := limited.Header().Get("Retry-After")
+	if seconds, err := strconv.Atoi(retryAfter); err != nil || seconds < 1 {
+		t.Errorf("Retry-After = %q, want positive integer seconds", retryAfter)
+	}
+
+	other := httptest.NewRecorder()
+	handler.ServeHTTP(other, newRegisterRequest(`{"username":"alice_1","password":"password-value"}`, ""))
+
+	if other.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("register route status = %d, want %d (independent limiter)", other.Code, http.StatusUnsupportedMediaType)
+	}
+}
+
+func TestAccessTokenTTLIsOneDay(t *testing.T) {
+	t.Parallel()
+
+	if accessTokenTTL != 24*time.Hour {
+		t.Fatalf("accessTokenTTL = %v, want %v", accessTokenTTL, 24*time.Hour)
 	}
 }
