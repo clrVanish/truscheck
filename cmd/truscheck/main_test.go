@@ -7,19 +7,51 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"truscheck/internal/config"
 )
 
-func testOpenDB(ctx context.Context, _ dbConfig) (*pgxpool.Pool, error) {
+const (
+	testLogLevelDebug = "DEBUG"
+	testLogLevelInfo  = "INFO"
+	testLogLevelWarn  = "WARN"
+)
+
+func setConfigEnv(t *testing.T, addr, level string) {
+	t.Helper()
+
+	t.Setenv("HTTP_ADDR", addr)
+	t.Setenv("LOG_LEVEL", level)
+	t.Setenv("DB_PASSWORD", "test-password")
+
+	for _, key := range []string{
+		"DB_HOST",
+		"DB_PORT",
+		"DB_NAME",
+		"DB_USER",
+		"DB_SSLMODE",
+		"CHECKIN_COOLDOWN",
+	} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func testOpenDB(ctx context.Context, _ config.DBConfig) (*pgxpool.Pool, error) {
 	return pgxpool.New(ctx, "postgres://test:test@localhost:5432/test?sslmode=disable")
 }
 
 func TestRunReturnsServerError(t *testing.T) {
-	setConfigEnv(t, ":5000", logLevelInfo)
+	setConfigEnv(t, ":5000", testLogLevelInfo)
 
 	var output bytes.Buffer
 	wantErr := errors.New("server failed")
@@ -46,7 +78,7 @@ func TestRunReturnsServerError(t *testing.T) {
 }
 
 func TestRunUsesConfiguredLogLevel(t *testing.T) {
-	setConfigEnv(t, ":5000", logLevelWarn)
+	setConfigEnv(t, ":5000", testLogLevelWarn)
 
 	var output bytes.Buffer
 
@@ -82,21 +114,21 @@ func TestRunDoesNotStartServerWithInvalidConfig(t *testing.T) {
 		{
 			name:     "invalid address",
 			addr:     "invalid-address",
-			logLevel: logLevelInfo,
-			wantErr:  errInvalidHTTPAddr,
+			logLevel: testLogLevelInfo,
+			wantErr:  config.ErrInvalidHTTPAddr,
 		},
 		{
 			name:     "invalid logging level",
 			addr:     ":5000",
 			logLevel: "INVALID",
-			wantErr:  errInvalidLogLevel,
+			wantErr:  config.ErrInvalidLogLevel,
 		},
 		{
 			name:     "invalid check-in cooldown",
 			addr:     ":5000",
-			logLevel: logLevelInfo,
+			logLevel: testLogLevelInfo,
 			cooldown: "abc",
-			wantErr:  errInvalidCheckInCooldown,
+			wantErr:  config.ErrInvalidCheckInCooldown,
 		},
 	}
 
@@ -105,7 +137,7 @@ func TestRunDoesNotStartServerWithInvalidConfig(t *testing.T) {
 			setConfigEnv(t, tc.addr, tc.logLevel)
 
 			if tc.cooldown != "" {
-				t.Setenv(envCheckInCooldown, tc.cooldown)
+				t.Setenv("CHECKIN_COOLDOWN", tc.cooldown)
 			}
 
 			var output bytes.Buffer
@@ -139,7 +171,7 @@ func TestRunWithContext(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	setConfigEnv(t, listener.Addr().String(), logLevelInfo)
+	setConfigEnv(t, listener.Addr().String(), testLogLevelInfo)
 
 	var output bytes.Buffer
 
@@ -157,7 +189,7 @@ func TestRunWithContext(t *testing.T) {
 	}()
 
 	client := &http.Client{Timeout: time.Second}
-	url := "http://" + listener.Addr().String() + healthPath
+	url := "http://" + listener.Addr().String() + "/health"
 
 	var resp *http.Response
 
@@ -194,13 +226,13 @@ func TestRunWithContext(t *testing.T) {
 }
 
 func TestRunDoesNotStartServerWhenDatabaseConnectionFails(t *testing.T) {
-	setConfigEnv(t, ":5000", logLevelInfo)
+	setConfigEnv(t, ":5000", testLogLevelInfo)
 
 	var output bytes.Buffer
 
 	dbErr := errors.New("database connection failed")
 
-	openDB := func(context.Context, dbConfig) (*pgxpool.Pool, error) {
+	openDB := func(context.Context, config.DBConfig) (*pgxpool.Pool, error) {
 		return nil, dbErr
 	}
 
@@ -229,11 +261,11 @@ func TestRunDoesNotStartServerWhenDatabaseConnectionFails(t *testing.T) {
 func TestRunLogsDatabaseConnection(t *testing.T) {
 	const secret = "secret-marker-password"
 
-	setConfigEnv(t, ":5000", logLevelInfo)
-	t.Setenv(envDBHost, "db.example.com")
-	t.Setenv(envDBPort, "5433")
-	t.Setenv(envDBName, "custom_db")
-	t.Setenv(envDBPassword, secret)
+	setConfigEnv(t, ":5000", testLogLevelInfo)
+	t.Setenv("DB_HOST", "db.example.com")
+	t.Setenv("DB_PORT", "5433")
+	t.Setenv("DB_NAME", "custom_db")
+	t.Setenv("DB_PASSWORD", secret)
 
 	var output bytes.Buffer
 
@@ -264,11 +296,11 @@ func TestRunLogsDatabaseConnection(t *testing.T) {
 }
 
 func TestRunClosesPoolWhenListenFails(t *testing.T) {
-	setConfigEnv(t, ":5000", logLevelInfo)
+	setConfigEnv(t, ":5000", testLogLevelInfo)
 
 	var pool *pgxpool.Pool
 
-	openDB := func(ctx context.Context, cfg dbConfig) (*pgxpool.Pool, error) {
+	openDB := func(ctx context.Context, cfg config.DBConfig) (*pgxpool.Pool, error) {
 		p, err := testOpenDB(ctx, cfg)
 		pool = p
 		return p, err
@@ -302,12 +334,12 @@ func TestRunClosesPoolWhenListenFails(t *testing.T) {
 func TestRunDoesNotLogPasswordWhenDatabaseConnectionFails(t *testing.T) {
 	const secret = "secret-marker-password"
 
-	setConfigEnv(t, ":5000", logLevelDebug)
-	t.Setenv(envDBPassword, secret)
+	setConfigEnv(t, ":5000", testLogLevelDebug)
+	t.Setenv("DB_PASSWORD", secret)
 
 	var output bytes.Buffer
 
-	openDB := func(context.Context, dbConfig) (*pgxpool.Pool, error) {
+	openDB := func(context.Context, config.DBConfig) (*pgxpool.Pool, error) {
 		return nil, errors.New("database connection failed")
 	}
 
@@ -321,5 +353,50 @@ func TestRunDoesNotLogPasswordWhenDatabaseConnectionFails(t *testing.T) {
 
 	if strings.Contains(output.String(), secret) {
 		t.Errorf("logs must not contain the database password: %s", output.String())
+	}
+}
+
+func TestNewHTTPServerTimeouts(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "pong")
+	})
+
+	server := newHTTPServer("127.0.0.1:8080", mux)
+
+	if server.Addr != "127.0.0.1:8080" {
+		t.Errorf("Addr = %q, want %q", server.Addr, "127.0.0.1:8080")
+	}
+
+	if server.Handler == nil {
+		t.Fatal("Handler = nil, want non-nil")
+	}
+
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/ping", nil))
+
+	if response.Code != http.StatusOK {
+		t.Errorf("handler status = %d, want %d", response.Code, http.StatusOK)
+	}
+
+	if response.Body.String() != "pong" {
+		t.Errorf("handler body = %q, want %q", response.Body.String(), "pong")
+	}
+
+	tests := []struct {
+		name string
+		got  time.Duration
+		want time.Duration
+	}{
+		{name: "ReadHeaderTimeout", got: server.ReadHeaderTimeout, want: 5 * time.Second},
+		{name: "ReadTimeout", got: server.ReadTimeout, want: 15 * time.Second},
+		{name: "WriteTimeout", got: server.WriteTimeout, want: 15 * time.Second},
+		{name: "IdleTimeout", got: server.IdleTimeout, want: 60 * time.Second},
+	}
+
+	for _, tc := range tests {
+		if tc.got != tc.want {
+			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
+		}
 	}
 }
