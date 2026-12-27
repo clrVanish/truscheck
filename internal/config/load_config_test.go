@@ -1,4 +1,4 @@
-package main
+package config
 
 import (
 	"errors"
@@ -46,7 +46,7 @@ func TestLoadConfig(t *testing.T) {
 		{
 			name:     "default address",
 			unset:    true,
-			wantAddr: defaultHTTPAddr,
+			wantAddr: DefaultHTTPAddr,
 		},
 		{
 			name:    "empty address",
@@ -105,30 +105,30 @@ func TestLoadConfig(t *testing.T) {
 				}
 			}
 
-			gotConfig, err := loadConfig()
+			gotConfig, err := Load()
 
 			if tc.wantErr {
-				if !errors.Is(err, errInvalidHTTPAddr) {
-					t.Fatalf("loadConfig() error = %v, want %v", err, errInvalidHTTPAddr)
+				if !errors.Is(err, ErrInvalidHTTPAddr) {
+					t.Fatalf("Load() error = %v, want %v", err, ErrInvalidHTTPAddr)
 				}
 
-				if gotConfig != (config{}) {
-					t.Fatalf("loadConfig() config = %+v, want empty config", gotConfig)
+				if gotConfig != (Config{}) {
+					t.Fatalf("Load() config = %+v, want empty config", gotConfig)
 				}
 
 				return
 			}
 
 			if err != nil {
-				t.Fatalf("loadConfig() error = %v, want nil", err)
+				t.Fatalf("Load() error = %v, want nil", err)
 			}
 
 			if gotConfig.Addr != tc.wantAddr {
-				t.Errorf("loadConfig() address = %q, want %q", gotConfig.Addr, tc.wantAddr)
+				t.Errorf("Load() address = %q, want %q", gotConfig.Addr, tc.wantAddr)
 			}
 
 			if gotConfig.LogLevel == nil {
-				t.Fatal("loadConfig() LogLevel = nil, want non-nil")
+				t.Fatal("Load() LogLevel = nil, want non-nil")
 			}
 		})
 	}
@@ -145,7 +145,7 @@ func TestLoadConfigLogLevel(t *testing.T) {
 		{
 			name:      "default log level",
 			unset:     true,
-			wantLevel: defaultLogLevel,
+			wantLevel: DefaultLogLevel,
 		},
 		{
 			name:      "debug level",
@@ -191,7 +191,7 @@ func TestLoadConfigLogLevel(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			setConfigEnv(t, defaultHTTPAddr, tc.value)
+			setConfigEnv(t, DefaultHTTPAddr, tc.value)
 
 			if tc.unset {
 				if err := os.Unsetenv(envLogLevel); err != nil {
@@ -199,30 +199,30 @@ func TestLoadConfigLogLevel(t *testing.T) {
 				}
 			}
 
-			gotConfig, err := loadConfig()
+			gotConfig, err := Load()
 
 			if tc.wantErr {
-				if !errors.Is(err, errInvalidLogLevel) {
-					t.Fatalf("loadConfig() error = %v, want %v", err, errInvalidLogLevel)
+				if !errors.Is(err, ErrInvalidLogLevel) {
+					t.Fatalf("Load() error = %v, want %v", err, ErrInvalidLogLevel)
 				}
 
-				if gotConfig != (config{}) {
-					t.Fatalf("loadConfig() config = %+v, want empty config", gotConfig)
+				if gotConfig != (Config{}) {
+					t.Fatalf("Load() config = %+v, want empty config", gotConfig)
 				}
 
 				return
 			}
 
 			if err != nil {
-				t.Fatalf("loadConfig() error = %v, want nil", err)
+				t.Fatalf("Load() error = %v, want nil", err)
 			}
 
 			if gotConfig.LogLevel == nil {
-				t.Fatal("loadConfig() LogLevel = nil, want non-nil")
+				t.Fatal("Load() LogLevel = nil, want non-nil")
 			}
 
 			if *gotConfig.LogLevel != tc.wantLevel {
-				t.Errorf("loadConfig() LogLevel = %s, want %s", *gotConfig.LogLevel, tc.wantLevel)
+				t.Errorf("Load() LogLevel = %s, want %s", *gotConfig.LogLevel, tc.wantLevel)
 			}
 		})
 	}
@@ -239,7 +239,7 @@ func TestLoadConfigCheckInCooldown(t *testing.T) {
 		{
 			name:  "default cooldown",
 			unset: true,
-			want:  defaultCheckInCooldown,
+			want:  DefaultCheckInCooldown,
 		},
 		{
 			name:  "thirty seconds",
@@ -370,7 +370,7 @@ func TestLoadConfigCheckInCooldown(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			setConfigEnv(t, defaultHTTPAddr, logLevelInfo)
+			setConfigEnv(t, DefaultHTTPAddr, logLevelInfo)
 
 			if tc.unset {
 				if err := os.Unsetenv(envCheckInCooldown); err != nil {
@@ -380,26 +380,26 @@ func TestLoadConfigCheckInCooldown(t *testing.T) {
 				t.Setenv(envCheckInCooldown, tc.value)
 			}
 
-			gotConfig, err := loadConfig()
+			gotConfig, err := Load()
 
 			if tc.wantErr {
-				if !errors.Is(err, errInvalidCheckInCooldown) {
-					t.Fatalf("loadConfig() error = %v, want %v", err, errInvalidCheckInCooldown)
+				if !errors.Is(err, ErrInvalidCheckInCooldown) {
+					t.Fatalf("Load() error = %v, want %v", err, ErrInvalidCheckInCooldown)
 				}
 
-				if gotConfig != (config{}) {
-					t.Fatalf("loadConfig() config = %+v, want empty config", gotConfig)
+				if gotConfig != (Config{}) {
+					t.Fatalf("Load() config = %+v, want empty config", gotConfig)
 				}
 
 				return
 			}
 
 			if err != nil {
-				t.Fatalf("loadConfig() error = %v, want nil", err)
+				t.Fatalf("Load() error = %v, want nil", err)
 			}
 
 			if gotConfig.CheckInCooldown != tc.want {
-				t.Errorf("loadConfig() CheckInCooldown = %s, want %s", gotConfig.CheckInCooldown, tc.want)
+				t.Errorf("Load() CheckInCooldown = %s, want %s", gotConfig.CheckInCooldown, tc.want)
 			}
 		})
 	}
@@ -409,7 +409,7 @@ func TestLoadDBConfig(t *testing.T) {
 	tests := []struct {
 		name       string
 		setEnv     func(t *testing.T)
-		wantConfig dbConfig
+		wantConfig DBConfig
 		wantErr    error
 	}{
 		{
@@ -430,13 +430,13 @@ func TestLoadDBConfig(t *testing.T) {
 
 				t.Setenv(envDBPassword, "test-password")
 			},
-			wantConfig: dbConfig{
-				Host:     defaultDBHost,
-				Port:     defaultDBPort,
-				Name:     defaultDBName,
-				User:     defaultDBUser,
+			wantConfig: DBConfig{
+				Host:     DefaultDBHost,
+				Port:     DefaultDBPort,
+				Name:     DefaultDBName,
+				User:     DefaultDBUser,
 				Password: "test-password",
-				SSLMode:  defaultDBSSLMode,
+				SSLMode:  DefaultDBSSLMode,
 			},
 		},
 		{
@@ -449,7 +449,7 @@ func TestLoadDBConfig(t *testing.T) {
 				t.Setenv(envDBPassword, "custom_password")
 				t.Setenv(envDBSSLMode, dbSSLModeRequire)
 			},
-			wantConfig: dbConfig{
+			wantConfig: DBConfig{
 				Host:     "db.example.com",
 				Port:     "5433",
 				Name:     "custom_db",
@@ -466,14 +466,14 @@ func TestLoadDBConfig(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wantErr: errMissingDBPassword,
+			wantErr: ErrMissingDBPassword,
 		},
 		{
 			name: "empty password",
 			setEnv: func(t *testing.T) {
 				t.Setenv(envDBPassword, "")
 			},
-			wantErr: errMissingDBPassword,
+			wantErr: ErrMissingDBPassword,
 		},
 		{
 			name: "invalid ssl mode",
@@ -481,7 +481,7 @@ func TestLoadDBConfig(t *testing.T) {
 				t.Setenv(envDBPassword, "test-password")
 				t.Setenv(envDBSSLMode, "bogus")
 			},
-			wantErr: errInvalidDBSSLMode,
+			wantErr: ErrInvalidDBSSLMode,
 		},
 		{
 			name: "empty ssl mode",
@@ -489,7 +489,7 @@ func TestLoadDBConfig(t *testing.T) {
 				t.Setenv(envDBPassword, "test-password")
 				t.Setenv(envDBSSLMode, "")
 			},
-			wantErr: errInvalidDBSSLMode,
+			wantErr: ErrInvalidDBSSLMode,
 		},
 		{
 			name: "empty host",
@@ -497,7 +497,7 @@ func TestLoadDBConfig(t *testing.T) {
 				t.Setenv(envDBPassword, "test-password")
 				t.Setenv(envDBHost, "")
 			},
-			wantErr: errEmptyDBVariable,
+			wantErr: ErrEmptyDBVariable,
 		},
 		{
 			name: "empty port",
@@ -505,7 +505,7 @@ func TestLoadDBConfig(t *testing.T) {
 				t.Setenv(envDBPassword, "test-password")
 				t.Setenv(envDBPort, "")
 			},
-			wantErr: errEmptyDBVariable,
+			wantErr: ErrEmptyDBVariable,
 		},
 		{
 			name: "empty name",
@@ -513,7 +513,7 @@ func TestLoadDBConfig(t *testing.T) {
 				t.Setenv(envDBPassword, "test-password")
 				t.Setenv(envDBName, "")
 			},
-			wantErr: errEmptyDBVariable,
+			wantErr: ErrEmptyDBVariable,
 		},
 		{
 			name: "empty user",
@@ -521,7 +521,7 @@ func TestLoadDBConfig(t *testing.T) {
 				t.Setenv(envDBPassword, "test-password")
 				t.Setenv(envDBUser, "")
 			},
-			wantErr: errEmptyDBVariable,
+			wantErr: ErrEmptyDBVariable,
 		},
 	}
 
