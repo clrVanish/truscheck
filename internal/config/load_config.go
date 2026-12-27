@@ -1,4 +1,4 @@
-package main
+package config
 
 import (
 	"errors"
@@ -12,10 +12,10 @@ import (
 
 const (
 	envHTTPAddr     = "HTTP_ADDR"
-	defaultHTTPAddr = ":5000"
+	DefaultHTTPAddr = ":5000"
 
 	envLogLevel     = "LOG_LEVEL"
-	defaultLogLevel = slog.LevelInfo
+	DefaultLogLevel = slog.LevelInfo
 
 	logLevelDebug = "DEBUG"
 	logLevelInfo  = "INFO"
@@ -29,11 +29,11 @@ const (
 	envDBPassword = "DB_PASSWORD"
 	envDBSSLMode  = "DB_SSLMODE"
 
-	defaultDBHost    = "localhost"
-	defaultDBPort    = "5432"
-	defaultDBName    = "truscheck"
-	defaultDBUser    = "truscheck"
-	defaultDBSSLMode = "disable"
+	DefaultDBHost    = "localhost"
+	DefaultDBPort    = "5432"
+	DefaultDBName    = "truscheck"
+	DefaultDBUser    = "truscheck"
+	DefaultDBSSLMode = "disable"
 
 	dbSSLModeDisable    = "disable"
 	dbSSLModeAllow      = "allow"
@@ -43,27 +43,27 @@ const (
 	dbSSLModeVerifyFull = "verify-full"
 
 	envCheckInCooldown     = "CHECKIN_COOLDOWN"
-	defaultCheckInCooldown = time.Hour
+	DefaultCheckInCooldown = time.Hour
 )
 
 var (
-	errInvalidHTTPAddr   = errors.New("invalid HTTP_ADDR, expected address in host:port format")
-	errInvalidLogLevel   = errors.New("incorrect logging level")
-	errMissingDBPassword = errors.New("required environment variable DB_PASSWORD is not set")
-	errEmptyDBVariable   = errors.New("database environment variable must not be empty")
-	errInvalidDBSSLMode  = errors.New("invalid DB_SSLMODE, expected one of: disable, allow, prefer, require, verify-ca, verify-full")
+	ErrInvalidHTTPAddr   = errors.New("invalid HTTP_ADDR, expected address in host:port format")
+	ErrInvalidLogLevel   = errors.New("incorrect logging level")
+	ErrMissingDBPassword = errors.New("required environment variable DB_PASSWORD is not set")
+	ErrEmptyDBVariable   = errors.New("database environment variable must not be empty")
+	ErrInvalidDBSSLMode  = errors.New("invalid DB_SSLMODE, expected one of: disable, allow, prefer, require, verify-ca, verify-full")
 
-	errInvalidCheckInCooldown = errors.New("invalid CHECKIN_COOLDOWN, expected positive duration in s, m or h (e.g. 30s, 15m, 2h, 1h30m)")
+	ErrInvalidCheckInCooldown = errors.New("invalid CHECKIN_COOLDOWN, expected positive duration in s, m or h (e.g. 30s, 15m, 2h, 1h30m)")
 )
 
-type config struct {
+type Config struct {
 	Addr            string
 	LogLevel        *slog.Level
-	DB              dbConfig
+	DB              DBConfig
 	CheckInCooldown time.Duration
 }
 
-type dbConfig struct {
+type DBConfig struct {
 	Host     string
 	Port     string
 	Name     string
@@ -72,15 +72,15 @@ type dbConfig struct {
 	SSLMode  string
 }
 
-func loadConfig() (config, error) {
+func Load() (Config, error) {
 	addr, addrIsSet := os.LookupEnv(envHTTPAddr)
 	if !addrIsSet {
-		addr = defaultHTTPAddr
+		addr = DefaultHTTPAddr
 	}
 
 	validatedAddr, err := parseHTTPAddr(addr)
 	if err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 
 	logLevelValue, logLevelIsSet := os.LookupEnv(envLogLevel)
@@ -88,30 +88,30 @@ func loadConfig() (config, error) {
 	var logLevel slog.Level
 
 	if !logLevelIsSet {
-		logLevel = defaultLogLevel
+		logLevel = DefaultLogLevel
 	} else {
 		logLevel, err = parseLogLevel(logLevelValue)
 		if err != nil {
-			return config{}, err
+			return Config{}, err
 		}
 	}
 
 	db, err := loadDBConfig()
 	if err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 
-	cooldown := defaultCheckInCooldown
+	cooldown := DefaultCheckInCooldown
 
 	cooldownValue, cooldownIsSet := os.LookupEnv(envCheckInCooldown)
 	if cooldownIsSet {
 		cooldown, err = parseCheckInCooldown(cooldownValue)
 		if err != nil {
-			return config{}, err
+			return Config{}, err
 		}
 	}
 
-	return config{
+	return Config{
 		Addr:            validatedAddr,
 		LogLevel:        &logLevel,
 		DB:              db,
@@ -126,51 +126,51 @@ func lookupNonEmptyEnv(key, fallback string) (string, error) {
 	}
 
 	if value == "" {
-		return "", fmt.Errorf("%w: %s", errEmptyDBVariable, key)
+		return "", fmt.Errorf("%w: %s", ErrEmptyDBVariable, key)
 	}
 
 	return value, nil
 }
 
-func loadDBConfig() (dbConfig, error) {
-	host, err := lookupNonEmptyEnv(envDBHost, defaultDBHost)
+func loadDBConfig() (DBConfig, error) {
+	host, err := lookupNonEmptyEnv(envDBHost, DefaultDBHost)
 	if err != nil {
-		return dbConfig{}, err
+		return DBConfig{}, err
 	}
 
-	port, err := lookupNonEmptyEnv(envDBPort, defaultDBPort)
+	port, err := lookupNonEmptyEnv(envDBPort, DefaultDBPort)
 	if err != nil {
-		return dbConfig{}, err
+		return DBConfig{}, err
 	}
 
-	name, err := lookupNonEmptyEnv(envDBName, defaultDBName)
+	name, err := lookupNonEmptyEnv(envDBName, DefaultDBName)
 	if err != nil {
-		return dbConfig{}, err
+		return DBConfig{}, err
 	}
 
-	user, err := lookupNonEmptyEnv(envDBUser, defaultDBUser)
+	user, err := lookupNonEmptyEnv(envDBUser, DefaultDBUser)
 	if err != nil {
-		return dbConfig{}, err
+		return DBConfig{}, err
 	}
 
 	password, passwordIsSet := os.LookupEnv(envDBPassword)
 	if !passwordIsSet || password == "" {
-		return dbConfig{}, errMissingDBPassword
+		return DBConfig{}, ErrMissingDBPassword
 	}
 
 	sslMode, sslModeIsSet := os.LookupEnv(envDBSSLMode)
 	if !sslModeIsSet {
-		sslMode = defaultDBSSLMode
+		sslMode = DefaultDBSSLMode
 	} else {
 		parsedSSLMode, err := parseDBSSLMode(sslMode)
 		if err != nil {
-			return dbConfig{}, err
+			return DBConfig{}, err
 		}
 
 		sslMode = parsedSSLMode
 	}
 
-	return dbConfig{
+	return DBConfig{
 		Host:     host,
 		Port:     port,
 		Name:     name,
@@ -186,33 +186,33 @@ func parseDBSSLMode(value string) (string, error) {
 		dbSSLModeRequire, dbSSLModeVerifyCA, dbSSLModeVerifyFull:
 		return value, nil
 	default:
-		return "", fmt.Errorf("%w: %q", errInvalidDBSSLMode, value)
+		return "", fmt.Errorf("%w: %q", ErrInvalidDBSSLMode, value)
 	}
 }
 
 func parseHTTPAddr(addr string) (string, error) {
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", fmt.Errorf("%w: %q: %w", errInvalidHTTPAddr, addr, err)
+		return "", fmt.Errorf("%w: %q: %w", ErrInvalidHTTPAddr, addr, err)
 	}
 
 	if port == "" {
-		return "", fmt.Errorf("%w: %q", errInvalidHTTPAddr, addr)
+		return "", fmt.Errorf("%w: %q", ErrInvalidHTTPAddr, addr)
 	}
 
 	for _, char := range port {
 		if char < '0' || char > '9' {
-			return "", fmt.Errorf("%w: %q", errInvalidHTTPAddr, addr)
+			return "", fmt.Errorf("%w: %q", ErrInvalidHTTPAddr, addr)
 		}
 	}
 
 	portNumber, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
-		return "", fmt.Errorf("%w: %q: %w", errInvalidHTTPAddr, addr, err)
+		return "", fmt.Errorf("%w: %q: %w", ErrInvalidHTTPAddr, addr, err)
 	}
 
 	if portNumber == 0 {
-		return "", fmt.Errorf("%w: port must be between 1 and 65535", errInvalidHTTPAddr)
+		return "", fmt.Errorf("%w: port must be between 1 and 65535", ErrInvalidHTTPAddr)
 	}
 
 	return addr, nil
@@ -229,22 +229,22 @@ func parseLogLevel(value string) (slog.Level, error) {
 	case logLevelError:
 		return slog.LevelError, nil
 	default:
-		return 0, fmt.Errorf("%w: %q", errInvalidLogLevel, value)
+		return 0, fmt.Errorf("%w: %q", ErrInvalidLogLevel, value)
 	}
 }
 
 func parseCheckInCooldown(value string) (time.Duration, error) {
 	if !isCooldownSyntax(value) {
-		return 0, fmt.Errorf("%w: %q", errInvalidCheckInCooldown, value)
+		return 0, fmt.Errorf("%w: %q", ErrInvalidCheckInCooldown, value)
 	}
 
 	duration, err := time.ParseDuration(value)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %q", errInvalidCheckInCooldown, value)
+		return 0, fmt.Errorf("%w: %q", ErrInvalidCheckInCooldown, value)
 	}
 
 	if duration <= 0 {
-		return 0, fmt.Errorf("%w: %q", errInvalidCheckInCooldown, value)
+		return 0, fmt.Errorf("%w: %q", ErrInvalidCheckInCooldown, value)
 	}
 
 	return duration, nil
