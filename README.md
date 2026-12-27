@@ -1,6 +1,6 @@
 # truscheck
 
-Go backend for Truscheck: HTTP server with a health check endpoint, user registration and a PostgreSQL connection pool.
+Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication and a PostgreSQL connection pool.
 
 ## Requirements
 
@@ -95,7 +95,7 @@ Data is stored in a Docker volume and survives container removal.
 
 ## Database migrations
 
-Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/`. `00001_create_users.sql` creates the `users` table; `00002_users_city_recovery_code.sql` removes the `email` column, adds `city` (default `'Другой'`) and `recovery_code_hash`, and is irreversible for existing users: applying it deletes all existing rows. Rolling `00002` back restores the `email` column and its unique index, but deleted users and their email values cannot be restored. Migrations run only via these explicit commands, never at startup or from HTTP requests:
+Migrations use goose v3.30.2 (`go tool goose`, pinned in `go.mod`) and live in `internal/db/migrations/`. `00001_create_users.sql` creates the `users` table; `00002_users_city_recovery_code.sql` removes the `email` column, adds `city` (default `'Другой'`) and `recovery_code_hash`, and is irreversible for existing users: applying it deletes all existing rows. Rolling `00002` back restores the `email` column and its unique index, but deleted users and their email values cannot be restored. `00003_create_sessions.sql` creates the `sessions` table for login sessions (see [Sessions schema](#sessions-schema)); rolling `00003` back drops all sessions and invalidates all issued access tokens (users must log in again), and dropped sessions cannot be restored. Migrations run only via these explicit commands, never at startup or from HTTP requests:
 
 ```powershell
 make migrate-up        # apply pending migrations
@@ -189,11 +189,85 @@ The `409` body does not name the database constraint. The `500` body contains no
 
 Logging: a successful registration logs `user registered` with `user_id` and `created_at` (UTC). Server-side failures log `user registration failed` with the error cause. Request bodies, passwords, password hashes, recovery codes and recovery code hashes are never logged, and client errors (`400`, `409`, `413`, `415`) are not logged with request values.
 
-Password and recovery code hashing: Argon2id via `golang.org/x/crypto/argon2` with centralized parameters in `internal/auth` (`m=65536` KiB / 64 MiB, `t=3`, `p=2`, random 16-byte salt per value, 32-byte key). Each hash is stored as a PHC string `$argon2id$v=19$m=65536,t=3,p=2$<salt>$<key>` with unpadded base64 salt and key. Only hashes are stored in `users.password_hash` and `users.recovery_code_hash`; plaintext values are never stored.
+Password and recovery code hashing: Argon2id via `golang.org/x/crypto/argon2` with centralized parameters in `internal/auth` (`m=65536` KiB / 64 MiB, `t=3`, `p=2`, random 16-byte salt per value, 32-byte key). Each hash is stored as a PHC string `$argon2id$v=19$m=65536,t=3,p=2$<salt>$<key>` with unpadded base64 salt and key. Only hashes are stored in `users.password_hash` and `users.recovery_code_hash`; plaintext values are never stored. Access tokens are full-entropy random values and are stored only as SHA-256 hashes (see [Bearer token authentication](#bearer-token-authentication)); Argon2id is reserved for low-entropy user secrets.
 
-Password verification (checking a password against the stored hash) is not implemented yet.
+Password verification (`auth.VerifyPassword`) checks a password against the stored Argon2id PHC hash: parameters and salt are read from the stored hash, the key is re-derived with `argon2.IDKey`, and the derived and stored keys are compared with constant-time comparison. It is used by login and rejects malformed stored hashes.
 
 Password reset is not implemented yet.
+
+### Login
+
+```http
+POST /api/v1/auth/login
+Content-Type: application/json
+
+{"username":"alice_01","password":"correct horse battery staple"}
+```
+
+Request rules are the same as for registration:
+
+- `Content-Type: application/json` is required; media type parameters such as `charset=utf-8` are accepted. A missing or different value returns `415 Unsupported Media Type` with `{"error":"unsupported media type"}`.
+- The request body is limited to 16 KiB; a larger body returns `413 Request Entity Too Large` with `{"error":"request body too large"}`.
+- The body must be one JSON object with exactly the string fields `username` and `password`. Malformed, unknown-field, trailing or wrong-type JSON and missing or empty values return `400 Bad Request` with `{"error":"invalid request"}`.
+- Validation runs before any database call: `username` is normalized and validated with the same rules as the repository (see [Validation rules](#validation-rules)); `password` is taken verbatim (8 to 128 bytes, not trimmed).
+
+Successful response (`200 OK`, `Content-Type: application/json`):
+
+```json
+{"access_token":"<43-character opaque token>","expires_at":"2027-12-27T15:04:05.123456789Z"}
+```
+
+Response fields:
+
+- `access_token`: opaque bearer token returned once at login; only its hash is stored in the database (see [Bearer token authentication](#bearer-token-authentication));
+- `expires_at`: token expiry time in UTC (RFC3339Nano).
+
+The response contains no username, password or password hash.
+
+Login errors are static JSON `{"error":"..."}` with `Content-Type: application/json`:
+
+| Case | Status | Body |
+|---|---|---|
+| Malformed, unknown-field or trailing JSON, missing fields, invalid username/password | `400 Bad Request` | `{"error":"invalid request"}` |
+| Wrong password or unknown username | `401 Unauthorized` | `{"error":"invalid credentials"}` |
+| Request body larger than 16 KiB | `413 Request Entity Too Large` | `{"error":"request body too large"}` |
+| Missing or non-JSON `Content-Type` | `415 Unsupported Media Type` | `{"error":"unsupported media type"}` |
+| Any other failure (database, password verification, token generation, session storage) | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+Wrong password and unknown username produce the same `401` status and the same body; the response does not reveal whether the username exists. A malformed username or password is rejected with `400` before any lookup.
+
+The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the login path (for example `GET /api/v1/auth/login`, with `Allow: POST`) remain the standard `ServeMux` plain-text responses, not JSON.
+
+Logging: a successful login logs `user logged in` with `user_id` and `expires_at` (UTC). Server-side failures log `user login failed` with the error cause. The access token, token hash, password, password hash, username and request body are never logged; `401` responses are not logged with request values.
+
+### Bearer token authentication
+
+Successful login issues an opaque access token:
+
+- the token is generated with `crypto/rand` from 32 random bytes (256 bits of entropy) and encoded as unpadded base64url (43 characters);
+- the default lifetime is 1 year (365 days); the lifetime is a fixed constant in code for the MVP and is not configurable through environment variables;
+- only the lowercase hex SHA-256 hash of the token is stored in `sessions.token_hash`; the plaintext token is returned only in the login response and is never stored or logged.
+
+Send the token in protected requests:
+
+```http
+GET /api/v1/example
+Authorization: Bearer <access_token>
+```
+
+Authentication middleware (`requireAuth`):
+
+- reads `Authorization: Bearer <token>` (the `Bearer` scheme is case-insensitive; exactly one space and a non-empty token without whitespace are required);
+- looks up the token hash in the `sessions` table and checks `expires_at`;
+- rejects a missing, malformed, unknown or expired token with `401 Unauthorized` and `{"error":"unauthorized"}`;
+- returns `500 Internal Server Error` with `{"error":"internal server error"}` on database or internal failure (cause logged server-side only);
+- on success stores the authenticated user ID in the request context for the protected handler; handlers must read the user ID only from that context, never from the request body, query, path or other headers.
+
+`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. No protected endpoint is implemented yet; the middleware is ready for future protected endpoints.
+
+MVP limitations: there is no refresh token, logout/revocation API, session rotation or automatic cleanup of expired sessions. An access token stays valid until `expires_at`; expired tokens are rejected on authentication.
 
 ## Users schema and model
 
@@ -209,6 +283,17 @@ Password reset is not implemented yet.
 IDs are UUID v4 generated in Go (`github.com/google/uuid`). `created_at` is set by the database and returned in UTC.
 
 Only the Argon2id hashes of the password and recovery code are stored, never their plaintext values. Registration computes both hashes in `internal/auth` (see [User registration](#user-registration)); the repository accepts precomputed hashes, stores them verbatim and excludes them from JSON (`User.RecoveryCodeHash` is tagged `json:"-"`). The model also exposes `City`.
+
+### Sessions schema
+
+| Column | Type | Constraints |
+|---|---|---|
+| `user_id` | `UUID` | `NOT NULL`, references `users(id)` with `ON DELETE CASCADE` |
+| `token_hash` | `TEXT` | primary key (unique index on `token_hash`) |
+| `expires_at` | `TIMESTAMPTZ` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+
+Only the lowercase hex SHA-256 hash of an access token is stored in `sessions.token_hash`; plaintext tokens are never stored. Each login inserts a new session row, so one user may have several active sessions. Expired sessions remain stored until removed manually or by a future cleanup feature, but tokens for them are rejected by authentication.
 
 ### Validation rules
 
@@ -226,7 +311,14 @@ Package `internal/user` provides `Create`, `GetByID` and `GetByUsername`. All of
 - A missing user returns an error matching both `ErrNotFound` and `pgx.ErrNoRows`.
 - Other database errors keep their cause (for example `*pgconn.PgError` with code `23505` for duplicate usernames) and never match `ErrNotFound`.
 
-User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)). Login, tokens and other user endpoints are not implemented yet.
+Package `internal/session` provides `Create` and `GetByTokenHash` for the `sessions` table, also with a `context.Context` and parameterized queries.
+
+- Invalid input returns `ErrInvalidUserID`, `ErrInvalidTokenHash` or `ErrInvalidExpiresAt` without querying the database.
+- A missing session returns an error matching both `ErrNotFound` and `pgx.ErrNoRows`.
+- Other database errors keep their cause (for example `*pgconn.PgError` with codes `23505` for duplicate `token_hash` or `23503` for an unknown `user_id`) and never match `ErrNotFound`.
+- `GetByTokenHash` returns expired sessions as well; expiry is enforced by the authentication middleware.
+
+User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)) and login as `POST /api/v1/auth/login` (see [Login](#login)). Password reset and other user endpoints are not implemented yet.
 
 ## Testing
 
@@ -284,26 +376,27 @@ go test -run TestMigrations -v .
 
 Each test uses only `TEST_DB_*`, creates and drops its own temporary database in `t.Cleanup` (even on failure), and writes migrations to a temp directory. Use a dedicated test user/database, not the development database.
 
-### User, password, recovery code and registration tests
+### User, auth, session, registration, login and middleware tests
 
 Unit tests need no database:
 
 ```powershell
 go test -v ./internal/user
 go test -v ./internal/auth
+go test -v ./internal/session
 ```
 
-`internal/auth` covers password validation/hashing and recovery code generation/hashing. Registration handler tests use `httptest` with stub dependencies (repository, recovery code generator and hashers), so they need no database; integration tests for the endpoint are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
+`internal/auth` covers password validation/hashing/verification and recovery code and access token generation/hashing. Registration handler tests, login handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
 
 ```powershell
-go test -run TestRegister -v .
-go test -run TestRegisterIntegration -v .
+go test -run 'TestRegister|TestLogin|TestAuthMiddleware' -v .
+go test -run 'TestLoginIntegration|TestMiddlewareIntegration' -v .
 ```
 
-Migration, repository and registration integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
+Migration, repository, registration, login and middleware integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
 
 ```powershell
-go test -run 'TestUsers|TestUserRepository|TestRegisterIntegration' -v .
+go test -run 'TestUsers|TestSessions|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
 ```
 
 Without `TEST_DB_*`, tests that need a database are skipped.
