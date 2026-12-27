@@ -1,0 +1,598 @@
+openapi: 3.0.3
+info:
+  title: truscheck API
+  version: 0.2.0
+  description: |
+    HTTP API of the truscheck backend: health check, registration, login with bearer-token authentication,
+    logout with session revocation, check-in creation with per-user cooldown, current check-in state (including
+    the remaining cooldown) and check-in history.
+
+    Common rules (see README.md for the full contract):
+    - JSON request bodies must be sent with `Content-Type: application/json`, must be a single strict JSON object
+      (unknown fields, trailing content and wrong types are rejected with `400`) and are limited to 16 KiB (`413`).
+    - JSON error bodies are static objects `{"error":"<message>"}` with `Content-Type: application/json`;
+      `500` responses never contain database or internal error details.
+    - Unknown routes return `404` and unsupported methods return `405` as plain-text `ServeMux` responses
+      (not JSON). `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405`
+      with `Allow: POST`. Read endpoints answer `405` with `Allow: GET, HEAD` for other methods.
+    - `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are rate limited per client IP (10 requests per
+      minute for each endpoint). Excess requests are rejected before body validation and password hashing with
+      `429 {"error":"too many requests"}` and a `Retry-After` header.
+    - Access tokens are valid for 24 hours; `POST /api/v1/auth/logout` revokes the current token immediately.
+    - Protected endpoints require `Authorization: Bearer <access_token>` issued by `POST /api/v1/auth/login`.
+      A missing, malformed, unknown or expired token returns `401 {"error":"unauthorized"}`.
+    - The owner of a check-in is taken only from the bearer token; `user_id` is never accepted from the request.
+    - All timestamps are returned in UTC as RFC3339Nano with a `Z` suffix.
+servers:
+  - url: http://localhost:5000
+    description: Default HTTP_ADDR (:5000)
+tags:
+  - name: Health
+  - name: Auth
+  - name: Check-ins
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Health check
+      operationId: getHealth
+      responses:
+        '200':
+          description: Service is up.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ok
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a user
+      description: |
+        Creates a user and returns the recovery code once. The username is trimmed and lowercased before
+        validation and storage. Passwords are hashed with Argon2id; the recovery code is returned in plaintext
+        only in this response. The endpoint is rate limited per client IP (10 requests per minute); excess
+        requests return `429` with `Retry-After` before the body is validated or any secret is hashed.
+      operationId: registerUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: User created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Username already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: username already exists
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in and issue an access token
+      description: |
+        Verifies the username and password and issues an opaque access token valid for 24 hours from now.
+        An unknown username and a wrong password return the same `401 invalid credentials` response.
+        The endpoint is rate limited per client IP (10 requests per minute); excess requests return `429` with
+        `Retry-After` before the body is validated or the password is hashed. The token can be revoked early
+        with `POST /api/v1/auth/logout`.
+      operationId: loginUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Logged in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Invalid username or password.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: invalid credentials
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Log out and revoke the current access token
+      description: |
+        Revokes the bearer token used for this request by deleting its session. No request body is expected (the
+        body is ignored and `Content-Type` is not required). On success the response is `204 No Content` with an
+        empty body; the same token is rejected with `401 {"error":"unauthorized"}` afterwards. Other tokens of the
+        same user are not affected. The token must be valid; a missing, malformed, unknown or expired token
+        returns `401` from the authentication middleware before the handler runs.
+      operationId: logoutUser
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Session revoked; no content.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/check-ins:
+    post:
+      tags: [Check-ins]
+      summary: Create a check-in
+      description: |
+        Creates a new check-in event for the authenticated user. Every accepted request inserts a separate
+        immutable row; previous check-ins are never updated or deleted.
+
+        Cooldown: at most one accepted check-in per user per `CHECKIN_COOLDOWN` (default `1h`), independent of
+        `status`. A check-in is allowed when the user has no check-ins or `now >= last created_at + cooldown`.
+        The check and the insert run atomically in one database transaction under a per-user advisory lock, so
+        concurrent requests of one user produce exactly one `201` and the rest `429`.
+      operationId: createCheckIn
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckInRequest'
+      responses:
+        '201':
+          description: Check-in created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckIn'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          description: |
+            Check-in cooldown is active. No row is created or modified. `Retry-After` is an integer number of
+            seconds until the next allowed check-in (rounded up, minimum 1).
+          headers:
+            Retry-After:
+              description: Seconds until the next allowed check-in (integer, at least 1).
+              schema:
+                type: integer
+                minimum: 1
+                example: 45
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: check-in cooldown active
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/check-ins/current:
+    get:
+      tags: [Check-ins]
+      summary: Get the current check-in state and the remaining cooldown
+      description: |
+        Returns the authenticated user's latest check-in selected by `created_at DESC, id DESC` (deterministic
+        tie-breaker by `id`) together with the cooldown state. Read-only: historical rows are never recomputed or
+        modified.
+
+        No query parameters are accepted: any query parameter (for example `?user_id=<uuid>`) or a malformed
+        query string returns `400 {"error":"invalid request"}`.
+
+        Cooldown fields are computed with database time (`clock_timestamp()`), the same clock used by
+        `POST /api/v1/check-ins`:
+
+        - Cooldown active (database now is earlier than `created_at + CHECKIN_COOLDOWN`): `next_allowed_at` is
+          `created_at + cooldown` (UTC) and `remaining_seconds` is the remaining time rounded up to whole seconds
+          (at least `1`); it is consistent within one second with the `Retry-After` of the `429` response.
+        - Cooldown expired (database now is at or after `created_at + cooldown`): `next_allowed_at` is `null`
+          and `remaining_seconds` is `0`; a new check-in is allowed.
+        - No check-ins yet: `id`, `status`, `created_at` and `next_allowed_at` are `null` and
+          `remaining_seconds` is `0`; there is no fictitious initial state.
+      operationId: getCurrentCheckIn
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: |
+            Latest check-in of the authenticated user with the cooldown state, or `null` check-in fields and
+            `remaining_seconds: 0` when there are no check-ins.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentCheckIn'
+              examples:
+                activeCooldown:
+                  summary: Latest check-in with an active cooldown
+                  value:
+                    id: 0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61
+                    status: wearing_underwear
+                    created_at: '2026-12-27T10:11:12.123456Z'
+                    next_allowed_at: '2026-12-27T11:11:12.123456Z'
+                    remaining_seconds: 45
+                expiredCooldown:
+                  summary: Latest check-in with an expired cooldown
+                  value:
+                    id: 0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61
+                    status: wearing_underwear
+                    created_at: '2026-12-27T10:11:12.123456Z'
+                    next_allowed_at: null
+                    remaining_seconds: 0
+                empty:
+                  summary: No check-ins yet
+                  value:
+                    id: null
+                    status: null
+                    created_at: null
+                    next_allowed_at: null
+                    remaining_seconds: 0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/me/check-ins:
+    get:
+      tags: [Check-ins]
+      summary: Get the authenticated user's check-in history
+      description: |
+        Returns the authenticated user's check-in events ordered `created_at DESC, id DESC` (newest first;
+        equal timestamps are ordered by `id` descending). Read-only; only the records of the user from the
+        bearer token are returned.
+
+        Pagination is keyset-based: pass the opaque `next_cursor` of the previous response as `cursor` to get
+        strictly older events. `next_cursor` is `null` on the last page; pages never duplicate or skip events.
+
+        Only `limit` and `cursor` query parameters are accepted. Any other parameter (including `user_id`,
+        `offset`, `page`, `status`) or a repeated/invalid parameter returns `400 {"error":"invalid request"}`.
+        When the user has no check-ins, `items` is an empty array `[]`, never `null`.
+      operationId: getCheckInHistory
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of check-ins of the authenticated user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckInHistoryResponse'
+              examples:
+                withNextPage:
+                  summary: Page with more records
+                  value:
+                    items:
+                      - id: 0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61
+                        status: wearing_underwear
+                        created_at: '2026-12-27T10:11:12.123456Z'
+                    next_cursor: <opaque-next-cursor>
+                lastPage:
+                  summary: Last page
+                  value:
+                    items:
+                      - id: 0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60
+                        status: not_wearing_underwear
+                        created_at: '2026-12-26T09:00:00Z'
+                    next_cursor: null
+                empty:
+                  summary: No check-ins yet
+                  value:
+                    items: []
+                    next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque access token from POST /api/v1/auth/login
+      description: |
+        `Authorization: Bearer <access_token>`. The `Bearer` scheme is case-insensitive; exactly one space and a
+        non-empty token without whitespace are required. Missing, malformed, unknown or expired tokens return
+        `401 {"error":"unauthorized"}`.
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Page size. Default `20`, minimum `1`, maximum `100`. Must be canonical decimal digits (no sign,
+        whitespace, leading zeros or fractional part); anything else returns `400`.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      example: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: |
+        Opaque token taken from the `next_cursor` field of the previous response. Do not build or interpret it.
+        An invalid or empty cursor returns `400`.
+      schema:
+        type: string
+      example: <opaque-next-cursor>
+  schemas:
+    Error:
+      type: object
+      description: Static JSON error body.
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: invalid request
+    RegisterRequest:
+      type: object
+      description: |
+        Strict JSON object (unknown fields rejected). `username` is trimmed and lowercased before validation:
+        3-32 characters from `a-z`, `0-9` and `_`. `password` must be 8-128 bytes.
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 3
+          maxLength: 32
+          pattern: '^[a-z0-9_]{3,32}$'
+          example: alice
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 128
+          example: correct-horse-battery
+    RegisterResponse:
+      type: object
+      required: [id, username, city, created_at, recovery_code]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60
+        username:
+          type: string
+          example: alice
+        city:
+          type: string
+          example: Другой
+        created_at:
+          type: string
+          format: date-time
+          example: '2026-12-27T10:11:12.123456Z'
+        recovery_code:
+          type: string
+          description: One-time plaintext recovery code (only its hash is stored).
+          example: JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: alice
+        password:
+          type: string
+          format: password
+          example: correct-horse-battery
+    LoginResponse:
+      type: object
+      required: [access_token, expires_at]
+      properties:
+        access_token:
+          type: string
+          description: 'Opaque access token (43-character unpadded base64url); send it as `Authorization: Bearer <token>`.'
+          example: q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6j7k8l9z0x1c2
+        expires_at:
+          type: string
+          format: date-time
+          description: Token expiry in UTC (24 hours after login; the token can be revoked earlier via logout).
+          example: '2026-12-28T10:11:12.123456Z'
+    CheckInStatus:
+      type: string
+      enum: [wearing_underwear, not_wearing_underwear]
+      description: Case-sensitive, no trimming.
+    CheckInRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          $ref: '#/components/schemas/CheckInStatus'
+    CheckIn:
+      type: object
+      required: [id, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: UUID v4 generated in Go for the check-in event.
+          example: 0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61
+        status:
+          $ref: '#/components/schemas/CheckInStatus'
+        created_at:
+          type: string
+          format: date-time
+          description: Event time in UTC (RFC3339Nano), set by the database.
+          example: '2026-12-27T10:11:12.123456Z'
+    CurrentCheckIn:
+      type: object
+      description: |
+        Latest check-in of the authenticated user with the cooldown state. When the user has no check-ins,
+        `id`, `status`, `created_at` and `next_allowed_at` are `null` and `remaining_seconds` is `0`.
+        `next_allowed_at` is `null` and `remaining_seconds` is `0` also when the cooldown has expired.
+      required: [id, status, created_at, next_allowed_at, remaining_seconds]
+      properties:
+        id:
+          type: string
+          format: uuid
+          nullable: true
+        status:
+          type: string
+          enum: [wearing_underwear, not_wearing_underwear]
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+        next_allowed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Earliest time the next check-in is allowed (`created_at + CHECKIN_COOLDOWN`, UTC) while the cooldown
+            is active; `null` when there are no check-ins or the cooldown has expired.
+          example: '2026-12-27T11:11:12.123456Z'
+        remaining_seconds:
+          type: integer
+          minimum: 0
+          description: |
+            Seconds until `next_allowed_at` (rounded up, at least `1`) while the cooldown is active; `0` when
+            there are no check-ins or the cooldown has expired.
+          example: 45
+    CheckInHistoryResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          description: Events of the authenticated user ordered `created_at DESC, id DESC`; empty array when there are none.
+          items:
+            $ref: '#/components/schemas/CheckIn'
+        next_cursor:
+          type: string
+          nullable: true
+          description: Opaque cursor for the next page, or `null` on the last page.
+  responses:
+    BadRequest:
+      description: Invalid request (validation, malformed or unknown-field JSON, invalid query parameters).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: invalid request
+    Unauthorized:
+      description: Missing, malformed, unknown or expired bearer token.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unauthorized
+    BodyTooLarge:
+      description: Request body larger than 16 KiB.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: request body too large
+    UnsupportedMediaType:
+      description: Missing or non-JSON `Content-Type`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unsupported media type
+    InternalError:
+      description: Internal or database failure; the body contains no details (the cause is logged server-side only).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: internal server error
+    RateLimited:
+      description: |
+        Too many requests to an auth endpoint from the same client IP (rate limit: 10 requests per minute per
+        client IP for each of `POST /api/v1/auth/register` and `POST /api/v1/auth/login`). The request is rejected
+        before body validation and password hashing and is not logged.
+      headers:
+        Retry-After:
+          description: Seconds until the next request is allowed (integer, at least 1).
+          schema:
+            type: integer
+            minimum: 1
+            example: 42
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: too many requests
+    MethodNotAllowed:
+      description: |
+        Method not allowed (standard `ServeMux` plain-text response with the `Allow` header).
+        For `POST`-only paths the header is `Allow: POST`; for the `GET` read paths it is `Allow: GET, HEAD`.
+      headers:
+        Allow:
+          description: Allowed methods for the path.
+          schema:
+            type: string
+            example: POST
+      content:
+        text/plain:
+          schema:
+            type: string
+            example: Method Not Allowed
