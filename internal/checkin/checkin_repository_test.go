@@ -1,8 +1,7 @@
-package main
+package checkin_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"strings"
@@ -13,26 +12,18 @@ import (
 	"github.com/google/uuid"
 
 	"truscheck/internal/checkin"
+	"truscheck/internal/db/dbtest"
 )
 
-func setUserCheckInsAge(ctx context.Context, db *sql.DB, userID uuid.UUID, age time.Duration) error {
-	_, err := db.ExecContext(ctx, `
-		UPDATE check_ins
-		SET created_at = clock_timestamp() - ($2::bigint * INTERVAL '1 microsecond')
-		WHERE user_id = $1::uuid
-	`, userID.String(), age.Microseconds())
-	return err
-}
-
 func TestCheckInRepositoryCreate(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -90,7 +81,7 @@ func TestCheckInRepositoryCreate(t *testing.T) {
 		t.Errorf("persisted created_at = %v, want %v", persistedCreatedAt, created.CreatedAt.Truncate(time.Microsecond))
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count = %d, want 1", got)
 	}
 
@@ -114,7 +105,7 @@ func TestCheckInRepositoryCreate(t *testing.T) {
 		return rowUserID, rowStatus, rowCreatedAt
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before second create: %v", err)
 	}
 	baselineUserID, baselineStatus, baselineCreatedAt := readFirstRow()
@@ -130,7 +121,7 @@ func TestCheckInRepositoryCreate(t *testing.T) {
 	if second.ID == created.ID {
 		t.Errorf("Create(second) ID = %v, want different from first %v", second.ID, created.ID)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after second create = %d, want 2", got)
 	}
 
@@ -140,7 +131,7 @@ func TestCheckInRepositoryCreate(t *testing.T) {
 			againUserID, againStatus, againCreatedAt, baselineUserID, baselineStatus, baselineCreatedAt)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before third create: %v", err)
 	}
 	baselineUserID, baselineStatus, baselineCreatedAt = readFirstRow()
@@ -159,7 +150,7 @@ func TestCheckInRepositoryCreate(t *testing.T) {
 	if third.ID == created.ID || third.ID == second.ID {
 		t.Errorf("Create(third) ID = %v, want different from previous IDs", third.ID)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 3 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 3 {
 		t.Errorf("check_ins row count after third create = %d, want 3", got)
 	}
 
@@ -171,11 +162,11 @@ func TestCheckInRepositoryCreate(t *testing.T) {
 }
 
 func TestCheckInRepositoryCreateRejectsInvalidInput(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	const statusMarker = "status-marker-xyz"
 	validUserID := uuid.MustParse("6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60")
@@ -272,7 +263,7 @@ func TestCheckInRepositoryCreateRejectsInvalidInput(t *testing.T) {
 	}
 
 	realRepo := checkin.NewRepository(pool)
-	if err := insertUsersRow(ctx, db, uuid.New().String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, uuid.New().String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 	for _, tc := range tests {
@@ -280,20 +271,20 @@ func TestCheckInRepositoryCreateRejectsInvalidInput(t *testing.T) {
 			t.Fatalf("Create(%s) error = nil, want validation error", tc.name)
 		}
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 0 {
 		t.Errorf("check_ins row count after invalid creates = %d, want 0", got)
 	}
 }
 
 func TestCheckInRepositoryCreateConflictsAndFK(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -311,22 +302,22 @@ func TestCheckInRepositoryCreateConflictsAndFK(t *testing.T) {
 		Status:   checkin.StatusWearingUnderwear,
 		Cooldown: time.Hour,
 	})
-	assertPgError(t, err, "23503", "check_ins_user_id_fkey")
+	dbtest.AssertPgError(t, err, "23503", "check_ins_user_id_fkey")
 
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count after unknown user create = %d, want 1", got)
 	}
 }
 
 func TestCheckInRepositoryCreateCanceledContext(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -345,25 +336,25 @@ func TestCheckInRepositoryCreateCanceledContext(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Create() error = %v, want errors.Is(_, context.Canceled)", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 0 {
 		t.Errorf("check_ins row count = %d, want 0", got)
 	}
 }
 
 func TestCheckInRepositoryCreateCooldown(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
 	otherUserID := uuid.New()
-	if err := insertUsersRow(ctx, db, otherUserID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, otherUserID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (second user): %v", err)
 	}
 
@@ -387,7 +378,7 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	if created.CreatedAt.Location() != time.UTC {
 		t.Errorf("Create(first) CreatedAt.Location() = %v, want time.UTC", created.CreatedAt.Location())
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Fatalf("check_ins row count after first create = %d, want 1", got)
 	}
 
@@ -446,7 +437,7 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	if cooldownErr.RetryAfter <= 0 || cooldownErr.RetryAfter > cooldown || cooldownErr.RetryAfter < 59*time.Minute {
 		t.Errorf("CooldownError.RetryAfter = %s, want in [59m, 1h]", cooldownErr.RetryAfter)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count after immediate repeat = %d, want 1", got)
 	}
 	assertFirstRowUnchanged("after immediate repeat")
@@ -457,7 +448,7 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 		Cooldown: cooldown,
 	})
 	assertCooldownActive("repeat with other status")
-	if got := countCheckInsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
 		t.Errorf("check_ins row count after other-status repeat = %d, want 1", got)
 	}
 
@@ -468,7 +459,7 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(other user) error = %v, want nil", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after other user create = %d, want 2", got)
 	}
 
@@ -479,7 +470,7 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	`, manualID, userID.String(), string(checkin.StatusNotWearingUnderwear)); err != nil {
 		t.Fatalf("insert older check-in row: %v", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 3 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 3 {
 		t.Fatalf("check_ins row count after manual older insert = %d, want 3", got)
 	}
 
@@ -489,11 +480,11 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 		Cooldown: cooldown,
 	})
 	assertCooldownActive("after manual older row")
-	if got := countCheckInsRows(t, ctx, db); got != 3 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 3 {
 		t.Errorf("check_ins row count after manual older row = %d, want 3", got)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins past cooldown: %v", err)
 	}
 	if _, err := repo.Create(ctx, checkin.CreateCheckInParams{
@@ -503,11 +494,11 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(after expiry) error = %v, want nil", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 4 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 4 {
 		t.Errorf("check_ins row count after expiry create = %d, want 4", got)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, cooldown); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, cooldown); err != nil {
 		t.Fatalf("age check-ins to exact cooldown: %v", err)
 	}
 	if _, err := repo.Create(ctx, checkin.CreateCheckInParams{
@@ -517,11 +508,11 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(at exact cooldown boundary) error = %v, want nil", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 5 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 5 {
 		t.Errorf("check_ins row count after boundary create = %d, want 5", got)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, cooldown-time.Second); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, cooldown-time.Second); err != nil {
 		t.Fatalf("age check-ins just inside cooldown: %v", err)
 	}
 	_, err = repo.Create(ctx, checkin.CreateCheckInParams{
@@ -533,11 +524,11 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	if cooldownErr.RetryAfter <= 0 || cooldownErr.RetryAfter > time.Second {
 		t.Errorf("CooldownError.RetryAfter = %s, want in (0, 1s]", cooldownErr.RetryAfter)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 5 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 5 {
 		t.Errorf("check_ins row count after blocked boundary create = %d, want 5", got)
 	}
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins after rejection: %v", err)
 	}
 	if _, err := repo.Create(ctx, checkin.CreateCheckInParams{
@@ -547,25 +538,25 @@ func TestCheckInRepositoryCreateCooldown(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create(after rejection and expiry) error = %v, want nil", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 6 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 6 {
 		t.Errorf("check_ins row count after post-rejection create = %d, want 6", got)
 	}
 }
 
 func TestCheckInRepositoryCreateCooldownConcurrent(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
 	otherUserID := uuid.New()
-	if err := insertUsersRow(ctx, db, otherUserID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, otherUserID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (second user): %v", err)
 	}
 
@@ -641,25 +632,25 @@ func TestCheckInRepositoryCreateCooldownConcurrent(t *testing.T) {
 	if userRows != 1 {
 		t.Errorf("check_ins rows for user = %d, want 1", userRows)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count = %d, want 2", got)
 	}
 }
 
 func TestCheckInRepositoryCreateCooldownPerUserLock(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	userA := uuid.New()
-	if err := insertUsersRow(ctx, db, userA.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userA.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (user A): %v", err)
 	}
 
 	userB := uuid.New()
-	if err := insertUsersRow(ctx, db, userB.String(), "bob", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userB.String(), "bob", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (user B): %v", err)
 	}
 
