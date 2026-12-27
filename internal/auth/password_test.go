@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -262,5 +263,144 @@ func TestHashPasswordDoesNotTrimPassword(t *testing.T) {
 	}
 	if bytes.Equal(parsed.key, trimmedKey) {
 		t.Fatalf("stored key matches Argon2id of the trimmed password; HashPassword silently trims input")
+	}
+}
+
+type argon2SlotHolds struct {
+	releases []func()
+}
+
+func holdAllArgon2Slots(t *testing.T) *argon2SlotHolds {
+	t.Helper()
+
+	held := &argon2SlotHolds{}
+	for i := 0; i < maxConcurrentArgon2; i++ {
+		held.releases = append(held.releases, acquireArgon2Slot())
+	}
+
+	t.Cleanup(held.releaseAll)
+
+	return held
+}
+
+func (h *argon2SlotHolds) releaseOne() {
+	release := h.releases[0]
+	h.releases = h.releases[1:]
+	release()
+}
+
+func (h *argon2SlotHolds) releaseAll() {
+	for _, release := range h.releases {
+		release()
+	}
+	h.releases = nil
+}
+
+func TestArgon2ConcurrencyLimit(t *testing.T) {
+	const password = "concurrency limit password"
+
+	held := holdAllArgon2Slots(t)
+
+	type hashResult struct {
+		hash string
+		err  error
+	}
+	results := make(chan hashResult, 1)
+
+	go func() {
+		hash, err := HashPassword(password)
+		results <- hashResult{hash: hash, err: err}
+	}()
+
+	select {
+	case result := <-results:
+		t.Fatalf("HashPassword finished while all %d slots were held (result = %+v)", maxConcurrentArgon2, result)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	held.releaseOne()
+
+	var result hashResult
+	select {
+	case result = <-results:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HashPassword did not finish within 5s after a slot was released")
+	}
+
+	if result.err != nil {
+		t.Fatalf("HashPassword() error = %v", result.err)
+	}
+	if !strings.HasPrefix(result.hash, "$argon2id$v=19$m=65536,t=3,p=2$") {
+		t.Fatalf("HashPassword() = %q, want argon2id PHC hash", result.hash)
+	}
+
+	held.releaseAll()
+
+	if got := len(argon2Slots); got != 0 {
+		t.Fatalf("argon2Slots length after release = %d, want 0", got)
+	}
+}
+
+func TestVerifyPasswordMalformedHashDoesNotWaitForSlot(t *testing.T) {
+	held := holdAllArgon2Slots(t)
+
+	matched, err := VerifyPassword("password-value", "plain-text")
+	if matched {
+		t.Fatal("VerifyPassword(malformed hash) = true, want false")
+	}
+	if !errors.Is(err, ErrMalformedHash) {
+		t.Fatalf("VerifyPassword(malformed hash) error = %v, want ErrMalformedHash", err)
+	}
+
+	held.releaseAll()
+}
+
+func TestVerifyPasswordBlocksUntilSlotAvailable(t *testing.T) {
+	const password = "slot wait password"
+
+	hash, err := HashPassword(password)
+	if err != nil {
+		t.Fatalf("HashPassword() error = %v", err)
+	}
+
+	held := holdAllArgon2Slots(t)
+
+	type verifyResult struct {
+		matched bool
+		err     error
+	}
+	results := make(chan verifyResult, 1)
+
+	go func() {
+		matched, err := VerifyPassword(password, hash)
+		results <- verifyResult{matched: matched, err: err}
+	}()
+
+	select {
+	case result := <-results:
+		t.Fatalf("VerifyPassword finished while all %d slots were held (result = %+v)", maxConcurrentArgon2, result)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	held.releaseOne()
+
+	var result verifyResult
+	select {
+	case result = <-results:
+	case <-time.After(5 * time.Second):
+		t.Fatal("VerifyPassword did not finish within 5s after a slot was released")
+	}
+
+	if result.err != nil {
+		t.Fatalf("VerifyPassword() error = %v", result.err)
+	}
+	if !result.matched {
+		t.Fatal("VerifyPassword(correct password) = false, want true")
+	}
+
+	held.releaseAll()
+
+	if got := len(argon2Slots); got != 0 {
+		t.Fatalf("argon2Slots length after release = %d, want 0", got)
 	}
 }
