@@ -1,8 +1,7 @@
-package main
+package checkin_test
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -11,25 +10,42 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"truscheck/internal/checkin"
+	"truscheck/internal/db/dbtest"
 )
-
-func insertCheckInRowAt(ctx context.Context, db *sql.DB, id, userID uuid.UUID, status checkin.Status, createdAt time.Time) error {
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO check_ins (id, user_id, status, created_at)
-		VALUES ($1::uuid, $2::uuid, $3, $4)
-	`, id.String(), userID.String(), string(status), createdAt.UTC())
-	return err
-}
 
 func TestCheckInRepositoryLatestRejectsInvalidInput(t *testing.T) {
 	t.Parallel()
 
-	latest, err := checkin.NewRepository(nil).Latest(context.Background(), uuid.Nil)
-	if !errors.Is(err, checkin.ErrInvalidUserID) {
-		t.Fatalf("Latest(nil user) error = %v, want %v", err, checkin.ErrInvalidUserID)
+	repo := checkin.NewRepository(nil)
+	validUserID := uuid.MustParse("6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60")
+
+	tests := []struct {
+		name     string
+		userID   uuid.UUID
+		cooldown time.Duration
+		wantErr  error
+	}{
+		{name: "nil user id", userID: uuid.Nil, cooldown: time.Hour, wantErr: checkin.ErrInvalidUserID},
+		{name: "zero cooldown", userID: validUserID, cooldown: 0, wantErr: checkin.ErrInvalidCooldown},
+		{name: "negative cooldown", userID: validUserID, cooldown: -time.Minute, wantErr: checkin.ErrInvalidCooldown},
+		{name: "nil user id with zero cooldown validates user id first", userID: uuid.Nil, cooldown: 0, wantErr: checkin.ErrInvalidUserID},
 	}
-	if latest.ID != uuid.Nil || latest.UserID != uuid.Nil || latest.Status != "" || !latest.CreatedAt.IsZero() {
-		t.Errorf("Latest(nil user) = %+v, want zero CheckIn", latest)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			state, err := repo.Latest(context.Background(), tc.userID, tc.cooldown)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Latest() error = %v, want %v", err, tc.wantErr)
+			}
+			if state.CheckIn.ID != uuid.Nil || state.CheckIn.UserID != uuid.Nil || state.CheckIn.Status != "" || !state.CheckIn.CreatedAt.IsZero() {
+				t.Errorf("Latest() = %+v, want zero CheckIn", state)
+			}
+			if state.Remaining != 0 {
+				t.Errorf("Latest() Remaining = %v, want 0", state.Remaining)
+			}
+		})
 	}
 }
 
@@ -107,32 +123,32 @@ func TestCheckInRepositoryListByUserRejectsInvalidInput(t *testing.T) {
 }
 
 func TestCheckInRepositoryLatest(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	repo := checkin.NewRepository(pool)
 
 	userID := uuid.New()
-	if err := insertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (alice): %v", err)
 	}
 
 	otherUserID := uuid.New()
-	if err := insertUsersRow(ctx, db, otherUserID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, otherUserID.String(), "bob", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (bob): %v", err)
 	}
 
 	tieUserID := uuid.New()
-	if err := insertUsersRow(ctx, db, tieUserID.String(), "carol", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, tieUserID.String(), "carol", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (carol): %v", err)
 	}
 
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
-	_, err := repo.Latest(ctx, userID)
+	_, err := repo.Latest(ctx, userID, time.Hour)
 	if !errors.Is(err, checkin.ErrNotFound) {
 		t.Fatalf("Latest(no rows) error = %v, want %v", err, checkin.ErrNotFound)
 	}
@@ -141,95 +157,143 @@ func TestCheckInRepositoryLatest(t *testing.T) {
 	}
 
 	firstID := uuid.New()
-	if err := insertCheckInRowAt(ctx, db, firstID, userID, checkin.StatusWearingUnderwear, base); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, firstID, userID, checkin.StatusWearingUnderwear, base); err != nil {
 		t.Fatalf("insert first check-in: %v", err)
 	}
 
-	latest, err := repo.Latest(ctx, userID)
+	state, err := repo.Latest(ctx, userID, time.Hour)
 	if err != nil {
 		t.Fatalf("Latest(single row) error = %v", err)
 	}
-	if latest.ID != firstID {
-		t.Errorf("Latest(single row) ID = %v, want %v", latest.ID, firstID)
+	if state.CheckIn.ID != firstID {
+		t.Errorf("Latest(single row) ID = %v, want %v", state.CheckIn.ID, firstID)
 	}
-	if latest.UserID != userID {
-		t.Errorf("Latest(single row) UserID = %v, want %v", latest.UserID, userID)
+	if state.CheckIn.UserID != userID {
+		t.Errorf("Latest(single row) UserID = %v, want %v", state.CheckIn.UserID, userID)
 	}
-	if latest.Status != checkin.StatusWearingUnderwear {
-		t.Errorf("Latest(single row) Status = %q, want %q", latest.Status, checkin.StatusWearingUnderwear)
+	if state.CheckIn.Status != checkin.StatusWearingUnderwear {
+		t.Errorf("Latest(single row) Status = %q, want %q", state.CheckIn.Status, checkin.StatusWearingUnderwear)
 	}
-	if !latest.CreatedAt.Equal(base) {
-		t.Errorf("Latest(single row) CreatedAt = %v, want %v", latest.CreatedAt, base)
+	if !state.CheckIn.CreatedAt.Equal(base) {
+		t.Errorf("Latest(single row) CreatedAt = %v, want %v", state.CheckIn.CreatedAt, base)
 	}
-	if latest.CreatedAt.Location() != time.UTC {
-		t.Errorf("Latest(single row) CreatedAt.Location() = %v, want time.UTC", latest.CreatedAt.Location())
+	if state.CheckIn.CreatedAt.Location() != time.UTC {
+		t.Errorf("Latest(single row) CreatedAt.Location() = %v, want time.UTC", state.CheckIn.CreatedAt.Location())
+	}
+	if state.Remaining != 0 {
+		t.Errorf("Latest(single old row) Remaining = %v, want 0", state.Remaining)
 	}
 
 	otherLatestID := uuid.New()
-	if err := insertCheckInRowAt(ctx, db, otherLatestID, otherUserID, checkin.StatusNotWearingUnderwear, base.Add(5*time.Second)); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, otherLatestID, otherUserID, checkin.StatusNotWearingUnderwear, base.Add(5*time.Second)); err != nil {
 		t.Fatalf("insert other user check-in: %v", err)
 	}
-	if err := insertCheckInRowAt(ctx, db, uuid.New(), userID, checkin.StatusNotWearingUnderwear, base.Add(time.Second)); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, uuid.New(), userID, checkin.StatusNotWearingUnderwear, base.Add(time.Second)); err != nil {
 		t.Fatalf("insert second check-in: %v", err)
 	}
 	newestID := uuid.New()
-	if err := insertCheckInRowAt(ctx, db, newestID, userID, checkin.StatusWearingUnderwear, base.Add(2*time.Second)); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, newestID, userID, checkin.StatusWearingUnderwear, base.Add(2*time.Second)); err != nil {
 		t.Fatalf("insert newest check-in: %v", err)
 	}
 
-	latest, err = repo.Latest(ctx, userID)
+	state, err = repo.Latest(ctx, userID, time.Hour)
 	if err != nil {
 		t.Fatalf("Latest(several rows) error = %v", err)
 	}
-	if latest.ID != newestID {
-		t.Errorf("Latest(several rows) ID = %v, want newest %v", latest.ID, newestID)
+	if state.CheckIn.ID != newestID {
+		t.Errorf("Latest(several rows) ID = %v, want newest %v", state.CheckIn.ID, newestID)
 	}
-	if latest.Status != checkin.StatusWearingUnderwear {
-		t.Errorf("Latest(several rows) Status = %q, want %q", latest.Status, checkin.StatusWearingUnderwear)
+	if state.CheckIn.Status != checkin.StatusWearingUnderwear {
+		t.Errorf("Latest(several rows) Status = %q, want %q", state.CheckIn.Status, checkin.StatusWearingUnderwear)
 	}
-	if !latest.CreatedAt.Equal(base.Add(2 * time.Second)) {
-		t.Errorf("Latest(several rows) CreatedAt = %v, want %v", latest.CreatedAt, base.Add(2*time.Second))
+	if !state.CheckIn.CreatedAt.Equal(base.Add(2 * time.Second)) {
+		t.Errorf("Latest(several rows) CreatedAt = %v, want %v", state.CheckIn.CreatedAt, base.Add(2*time.Second))
 	}
 
-	otherLatest, err := repo.Latest(ctx, otherUserID)
+	otherLatest, err := repo.Latest(ctx, otherUserID, time.Hour)
 	if err != nil {
 		t.Fatalf("Latest(other user) error = %v", err)
 	}
-	if otherLatest.ID != otherLatestID {
-		t.Errorf("Latest(other user) ID = %v, want %v", otherLatest.ID, otherLatestID)
+	if otherLatest.CheckIn.ID != otherLatestID {
+		t.Errorf("Latest(other user) ID = %v, want %v", otherLatest.CheckIn.ID, otherLatestID)
 	}
-	if otherLatest.UserID != otherUserID {
-		t.Errorf("Latest(other user) UserID = %v, want %v", otherLatest.UserID, otherUserID)
+	if otherLatest.CheckIn.UserID != otherUserID {
+		t.Errorf("Latest(other user) UserID = %v, want %v", otherLatest.CheckIn.UserID, otherUserID)
 	}
 
 	tieLowID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 	tieHighID := uuid.MustParse("00000000-0000-4000-8000-000000000002")
-	if err := insertCheckInRowAt(ctx, db, tieLowID, tieUserID, checkin.StatusWearingUnderwear, base); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, tieLowID, tieUserID, checkin.StatusWearingUnderwear, base); err != nil {
 		t.Fatalf("insert tie low check-in: %v", err)
 	}
-	if err := insertCheckInRowAt(ctx, db, tieHighID, tieUserID, checkin.StatusNotWearingUnderwear, base); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, tieHighID, tieUserID, checkin.StatusNotWearingUnderwear, base); err != nil {
 		t.Fatalf("insert tie high check-in: %v", err)
 	}
 
-	latest, err = repo.Latest(ctx, tieUserID)
+	state, err = repo.Latest(ctx, tieUserID, time.Hour)
 	if err != nil {
 		t.Fatalf("Latest(tie) error = %v", err)
 	}
-	if latest.ID != tieHighID {
-		t.Errorf("Latest(tie) ID = %v, want higher id %v", latest.ID, tieHighID)
+	if state.CheckIn.ID != tieHighID {
+		t.Errorf("Latest(tie) ID = %v, want higher id %v", state.CheckIn.ID, tieHighID)
 	}
-	if latest.Status != checkin.StatusNotWearingUnderwear {
-		t.Errorf("Latest(tie) Status = %q, want %q", latest.Status, checkin.StatusNotWearingUnderwear)
+	if state.CheckIn.Status != checkin.StatusNotWearingUnderwear {
+		t.Errorf("Latest(tie) Status = %q, want %q", state.CheckIn.Status, checkin.StatusNotWearingUnderwear)
 	}
 
-	rowCount := countCheckInsRows(t, ctx, db)
-	if _, err := repo.Latest(ctx, userID); err != nil {
+	freshUserID := uuid.New()
+	if err := dbtest.InsertUsersRow(ctx, db, freshUserID.String(), "dave", "password-hash", "recovery-hash"); err != nil {
+		t.Fatalf("insert users row (dave): %v", err)
+	}
+
+	var freshCreatedAt time.Time
+	if err := db.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&freshCreatedAt); err != nil {
+		t.Fatalf("query database clock: %v", err)
+	}
+	freshCreatedAt = freshCreatedAt.UTC()
+
+	freshID := uuid.New()
+	if err := dbtest.InsertCheckInRowAt(ctx, db, freshID, freshUserID, checkin.StatusWearingUnderwear, freshCreatedAt); err != nil {
+		t.Fatalf("insert fresh check-in: %v", err)
+	}
+
+	freshState, err := repo.Latest(ctx, freshUserID, time.Hour)
+	if err != nil {
+		t.Fatalf("Latest(fresh row) error = %v", err)
+	}
+	if freshState.CheckIn.ID != freshID {
+		t.Errorf("Latest(fresh row) ID = %v, want %v", freshState.CheckIn.ID, freshID)
+	}
+	if !freshState.CheckIn.CreatedAt.Equal(freshCreatedAt) {
+		t.Errorf("Latest(fresh row) CreatedAt = %v, want %v", freshState.CheckIn.CreatedAt, freshCreatedAt)
+	}
+	if freshState.Remaining <= 0 || freshState.Remaining > time.Hour {
+		t.Errorf("Latest(fresh row) Remaining = %v, want in (0, %v]", freshState.Remaining, time.Hour)
+	}
+
+	if err := dbtest.SetUserCheckInsAge(ctx, db, freshUserID, 2*time.Hour); err != nil {
+		t.Fatalf("age fresh check-in: %v", err)
+	}
+
+	agedState, err := repo.Latest(ctx, freshUserID, time.Hour)
+	if err != nil {
+		t.Fatalf("Latest(aged row) error = %v", err)
+	}
+	if agedState.CheckIn.ID != freshID {
+		t.Errorf("Latest(aged row) ID = %v, want %v", agedState.CheckIn.ID, freshID)
+	}
+	if agedState.Remaining != 0 {
+		t.Errorf("Latest(aged row) Remaining = %v, want 0", agedState.Remaining)
+	}
+
+	rowCount := dbtest.CountCheckInsRows(t, ctx, db)
+	if _, err := repo.Latest(ctx, userID, time.Hour); err != nil {
 		t.Fatalf("Latest(after reads) error = %v", err)
 	}
-	if _, err := repo.Latest(ctx, tieUserID); err != nil {
+	if _, err := repo.Latest(ctx, tieUserID, time.Hour); err != nil {
 		t.Fatalf("Latest(tie, after reads) error = %v", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != rowCount {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != rowCount {
 		t.Errorf("check_ins row count after reads = %d, want %d", got, rowCount)
 	}
 
@@ -253,26 +317,26 @@ func TestCheckInRepositoryLatest(t *testing.T) {
 }
 
 func TestCheckInRepositoryListByUser(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	repo := checkin.NewRepository(pool)
 
 	userA := uuid.New()
-	if err := insertUsersRow(ctx, db, userA.String(), "alice", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userA.String(), "alice", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (alice): %v", err)
 	}
 
 	userB := uuid.New()
-	if err := insertUsersRow(ctx, db, userB.String(), "bob", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userB.String(), "bob", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (bob): %v", err)
 	}
 
 	tieUser := uuid.New()
-	if err := insertUsersRow(ctx, db, tieUser.String(), "carol", "password-hash", "recovery-hash"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, tieUser.String(), "carol", "password-hash", "recovery-hash"); err != nil {
 		t.Fatalf("insert users row (carol): %v", err)
 	}
 
@@ -297,19 +361,19 @@ func TestCheckInRepositoryListByUser(t *testing.T) {
 	a3 := uuid.New()
 	b1 := uuid.New()
 	b2 := uuid.New()
-	if err := insertCheckInRowAt(ctx, db, a1, userA, checkin.StatusWearingUnderwear, base); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, a1, userA, checkin.StatusWearingUnderwear, base); err != nil {
 		t.Fatalf("insert a1: %v", err)
 	}
-	if err := insertCheckInRowAt(ctx, db, a2, userA, checkin.StatusNotWearingUnderwear, base.Add(time.Second)); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, a2, userA, checkin.StatusNotWearingUnderwear, base.Add(time.Second)); err != nil {
 		t.Fatalf("insert a2: %v", err)
 	}
-	if err := insertCheckInRowAt(ctx, db, a3, userA, checkin.StatusWearingUnderwear, base.Add(2*time.Second)); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, a3, userA, checkin.StatusWearingUnderwear, base.Add(2*time.Second)); err != nil {
 		t.Fatalf("insert a3: %v", err)
 	}
-	if err := insertCheckInRowAt(ctx, db, b1, userB, checkin.StatusWearingUnderwear, base.Add(3*time.Second)); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, b1, userB, checkin.StatusWearingUnderwear, base.Add(3*time.Second)); err != nil {
 		t.Fatalf("insert b1: %v", err)
 	}
-	if err := insertCheckInRowAt(ctx, db, b2, userB, checkin.StatusNotWearingUnderwear, base.Add(4*time.Second)); err != nil {
+	if err := dbtest.InsertCheckInRowAt(ctx, db, b2, userB, checkin.StatusNotWearingUnderwear, base.Add(4*time.Second)); err != nil {
 		t.Fatalf("insert b2: %v", err)
 	}
 
@@ -391,7 +455,7 @@ func TestCheckInRepositoryListByUser(t *testing.T) {
 	tieHigh := uuid.MustParse("00000000-0000-4000-8000-000000000003")
 	tieTime := base.Add(10 * time.Second)
 	for _, id := range []uuid.UUID{tieLow, tieMid, tieHigh} {
-		if err := insertCheckInRowAt(ctx, db, id, tieUser, checkin.StatusWearingUnderwear, tieTime); err != nil {
+		if err := dbtest.InsertCheckInRowAt(ctx, db, id, tieUser, checkin.StatusWearingUnderwear, tieTime); err != nil {
 			t.Fatalf("insert tie check-in %v: %v", id, err)
 		}
 	}
@@ -477,14 +541,14 @@ func TestCheckInRepositoryListByUser(t *testing.T) {
 	}
 
 	// Reads do not change rows.
-	rowCount := countCheckInsRows(t, ctx, db)
+	rowCount := dbtest.CountCheckInsRows(t, ctx, db)
 	if _, err := repo.ListByUser(ctx, checkin.ListCheckInsParams{UserID: userA, Limit: 2}); err != nil {
 		t.Fatalf("ListByUser(row stability) error = %v", err)
 	}
 	if _, err := repo.ListByUser(ctx, checkin.ListCheckInsParams{UserID: tieUser, Limit: 2}); err != nil {
 		t.Fatalf("ListByUser(tie, row stability) error = %v", err)
 	}
-	if got := countCheckInsRows(t, ctx, db); got != rowCount {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != rowCount {
 		t.Errorf("check_ins row count after reads = %d, want %d", got, rowCount)
 	}
 
