@@ -1,6 +1,6 @@
 # truscheck
 
-Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication, authenticated check-in creation and a PostgreSQL connection pool.
+Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication, authenticated check-in creation, current check-in state and check-in history endpoints, and a PostgreSQL connection pool.
 
 ## Requirements
 
@@ -277,7 +277,7 @@ Authentication middleware (`requireAuth`):
 - returns `500 Internal Server Error` with `{"error":"internal server error"}` on database or internal failure (cause logged server-side only);
 - on success stores the authenticated user ID in the request context for the protected handler; handlers must read the user ID only from that context, never from the request body, query, path or other headers.
 
-`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. `POST /api/v1/check-ins` is the protected endpoint: it is wrapped by `requireAuth` and reads the authenticated user ID from the request context (see [Create check-in](#create-check-in)).
+`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. The protected endpoints are `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)): each is wrapped by `requireAuth` and reads the authenticated user ID only from the request context. `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405 Method Not Allowed` with `Allow: POST` for `GET`.
 
 MVP limitations: there is no refresh token, logout/revocation API, session rotation or automatic cleanup of expired sessions. An access token stays valid until `expires_at`; expired tokens are rejected on authentication.
 
@@ -349,9 +349,105 @@ Check-in errors are static JSON `{"error":"..."}` with `Content-Type: applicatio
 
 The `500` body contains no database or internal error details; the cause is logged server-side only.
 
-`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in path (for example `GET /api/v1/check-ins`, with `Allow: POST`) remain the standard `ServeMux` plain-text responses, not JSON.
+`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in paths remain the standard `ServeMux` plain-text responses, not JSON: `GET /api/v1/check-ins` answers `405` with `Allow: POST` (the path is for check-in creation only; history lives at `/api/v1/me/check-ins`), and `PUT`, `POST` or `DELETE` on `/api/v1/check-ins/current` or `/api/v1/me/check-ins` answer `405` with `Allow: GET, HEAD`.
 
 Logging: a successful check-in logs `check-in created` with `check_in_id`, `user_id`, `status` and `created_at` (UTC). Server-side failures log `check-in creation failed` with the error cause. Access tokens, token hashes, passwords, request bodies and cooldown values are never logged; `400`, `401`, `413` and `415` responses are not logged with request values. A `429` cooldown rejection is not logged as `check-in created` and not logged as a server failure.
+
+### Current check-in state
+
+```http
+GET /api/v1/check-ins/current
+Authorization: Bearer <access_token>
+```
+
+Returns the authenticated user's latest check-in. The endpoint is read-only: it never recomputes, updates or deletes stored check-in rows.
+
+Rules:
+
+- `Authorization: Bearer <access_token>` is required; missing, malformed, unknown or expired tokens return `401 Unauthorized` with `{"error":"unauthorized"}` from the authentication middleware (see [Bearer token authentication](#bearer-token-authentication)).
+- No query parameters are accepted: any query parameter (for example `?user_id=<uuid>`) or a malformed query string returns `400 Bad Request` with `{"error":"invalid request"}`.
+- The owner is taken only from the bearer token via `requireAuth` and the request context; the client cannot pass or override `user_id` through the query, headers or body.
+- The latest event is selected by `created_at DESC, id DESC` (deterministic tie-breaker by `id`).
+- `created_at` is returned in UTC as RFC3339Nano with a `Z` suffix.
+
+Successful response (`200 OK`, `Content-Type: application/json`) when the user has at least one check-in:
+
+```json
+{"id":"0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61","status":"wearing_underwear","created_at":"2026-12-27T10:11:12.123456Z"}
+```
+
+When the user has no check-ins, the endpoint returns `200 OK` with the same three keys set to `null` — there is no fictitious initial state:
+
+```json
+{"id":null,"status":null,"created_at":null}
+```
+
+Error responses:
+
+| Case | Status | Body |
+|---|---|---|
+| Any query parameter or malformed query string | `400 Bad Request` | `{"error":"invalid request"}` |
+| Missing, malformed, unknown or expired bearer token | `401 Unauthorized` | `{"error":"unauthorized"}` |
+| Method other than `GET` | `405 Method Not Allowed` (with `Allow: GET, HEAD`) | ServeMux plain text |
+| Any internal or database failure | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+Logging: successful reads are not logged. A server-side failure logs `check-in current state failed` with the error cause; access tokens, token hashes, passwords, user IDs, query strings and response values are never logged.
+
+### Check-in history
+
+```http
+GET /api/v1/me/check-ins?limit=20&cursor=<next_cursor>
+Authorization: Bearer <access_token>
+```
+
+Returns the authenticated user's check-in events, newest first, with bounded pagination. The path is `/api/v1/me/check-ins`: `/api/v1/check-ins` is used by `POST` only and answers `405` (`Allow: POST`) for `GET`. The endpoint is read-only and returns only the records of the user from the bearer token.
+
+Sorting: `created_at DESC, id DESC` — newest first; rows with the same `created_at` are ordered by `id` descending (stable, deterministic order).
+
+Pagination (keyset cursor):
+
+- `limit` — page size. Default `20`, minimum `1`, maximum `100`. The value must be canonical decimal digits (`1`–`100`, no sign, no whitespace, no leading zeros, no fractional part); anything else returns `400`.
+- `cursor` — opaque token taken from the `next_cursor` field of the previous response; it is not meant to be built or interpreted by clients. An invalid or empty cursor returns `400`.
+- Only `limit` and `cursor` query parameters are accepted. Any other parameter (including `user_id`, `offset`, `page`, `status`) returns `400 Bad Request`; the client cannot filter by `user_id` or read another user's history.
+- `next_cursor` is `null` on the last page. Pages never duplicate or skip events, including when new check-ins are added between requests, because the cursor marks the position after the last returned row.
+
+Successful response example (`200 OK`, `Content-Type: application/json`):
+
+```json
+{"items":[{"id":"0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f61","status":"wearing_underwear","created_at":"2026-12-27T10:11:12.123456Z"}],"next_cursor":"<opaque-next-cursor>"}
+```
+
+Last page:
+
+```json
+{"items":[{"id":"0f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60","status":"not_wearing_underwear","created_at":"2026-12-26T09:00:00Z"}],"next_cursor":null}
+```
+
+No records — `items` is an empty array, never `null`:
+
+```json
+{"items":[],"next_cursor":null}
+```
+
+Response fields:
+
+- `items`: events of the authenticated user, ordered `created_at DESC, id DESC`; each item has `id`, `status` and `created_at` (UTC, RFC3339Nano with `Z`). Items never contain `user_id`.
+- `next_cursor`: opaque cursor for the next page or `null` on the last page. Pass it as `cursor` to get older events.
+
+Error responses:
+
+| Case | Status | Body |
+|---|---|---|
+| Invalid `limit`, invalid or empty `cursor`, unknown or repeated query parameter, malformed query string | `400 Bad Request` | `{"error":"invalid request"}` |
+| Missing, malformed, unknown or expired bearer token | `401 Unauthorized` | `{"error":"unauthorized"}` |
+| Method other than `GET` | `405 Method Not Allowed` (with `Allow: GET, HEAD`) | ServeMux plain text |
+| Any internal or database failure | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+Logging: successful reads are not logged. A server-side failure logs `check-in history failed` with the error cause; access tokens, token hashes, passwords, user IDs, query strings, cursors, limits and response values are never logged.
 
 ## Users schema and model
 
@@ -399,6 +495,8 @@ Usernames are case-insensitive: surrounding whitespace is trimmed and the value 
 - Recovery code hash: must not be empty or whitespace only.
 - Check-in status: exactly `wearing_underwear` or `not_wearing_underwear` (case-sensitive, no trimming).
 - Check-in cooldown (`CHECKIN_COOLDOWN`): positive duration made of `s`, `m` and `h` segments only (e.g. `30s`, `15m`, `2h`, `1h30m`); validated at startup.
+- Check-in history `limit`: integer from `1` to `100` (default `20`), canonical decimal digits only (no sign, whitespace, leading zeros or fractional part).
+- Check-in history `cursor`: only the opaque value from a previous `next_cursor`; invalid or empty values are rejected with `400`.
 
 ### Repository
 
@@ -415,15 +513,18 @@ Package `internal/session` provides `Create` and `GetByTokenHash` for the `sessi
 - Other database errors keep their cause (for example `*pgconn.PgError` with codes `23505` for duplicate `token_hash` or `23503` for an unknown `user_id`) and never match `ErrNotFound`.
 - `GetByTokenHash` returns expired sessions as well; expiry is enforced by the authentication middleware.
 
-Package `internal/checkin` provides `Create` for the `check_ins` table with a `context.Context` and parameterized queries; it is the only repository method, since check-ins are immutable.
+Package `internal/checkin` provides `Create`, `Latest` and `ListByUser` for the `check_ins` table with a `context.Context` and parameterized queries; check-ins are immutable, so there are no update or delete methods.
 
-- Invalid input returns `ErrInvalidUserID`, `ErrInvalidStatus` or `ErrInvalidCooldown` without querying the database.
+- `Create` rejects invalid input with `ErrInvalidUserID`, `ErrInvalidStatus` or `ErrInvalidCooldown` without querying the database.
 - `Create` takes the cooldown in its parameters, generates the UUID v4 in Go and runs the cooldown check and the insert atomically in one transaction under a per-user advisory lock, using `clock_timestamp()` for both the check and the new row; it returns the created row with `created_at` converted to UTC.
 - When the cooldown is active it returns `*CooldownError` (matching `ErrCooldownActive`, with `RetryAfter` set to the remaining duration) without inserting a row; the rollback releases the transaction and the lock.
 - Database errors keep their cause (for example `*pgconn.PgError` with code `23503` for an unknown `user_id` or `23514` for a rejected `status`), roll the transaction back and never match `ErrInvalidUserID`, `ErrInvalidStatus`, `ErrInvalidCooldown` or `ErrCooldownActive`.
-- Current-state and history endpoints (`GET /api/v1/check-ins/current`, `GET /api/v1/check-ins`) are not implemented yet.
+- `Latest` returns the user's latest check-in ordered by `created_at DESC, id DESC`; when the user has no check-ins it returns an error matching both `ErrNotFound` and `pgx.ErrNoRows` (the same not-found contract as `internal/user` and `internal/session`). A nil `user_id` returns `ErrInvalidUserID` without querying the database.
+- `ListByUser` takes `ListCheckInsParams{UserID, Limit, Cursor}` and returns a `HistoryPage{Items, NextCursor}`: only the given user's rows ordered `created_at DESC, id DESC`, at most `Limit` items, with `NextCursor` set to the last returned row when more rows exist (the query fetches `Limit+1` rows) and `nil` on the last page. `Items` is never `nil` (an empty slice for no rows), and a given cursor returns strictly older rows through the keyset predicate `(created_at, id) < (cursor.CreatedAt, cursor.ID)`.
+- `ListByUser` accepts `Limit` in `1..MaxHistoryLimit` (`DefaultHistoryLimit` = 20, `MaxHistoryLimit` = 100) and a cursor with a non-zero `CreatedAt` and a non-nil `ID`; invalid input returns `ErrInvalidUserID`, `ErrInvalidLimit` or `ErrInvalidCursor` without querying the database.
+- `Latest` and `ListByUser` are read-only parameterized `SELECT`s (no transaction, lock or write); `created_at` is returned in UTC.
 
-User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), and check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)). Password reset, current-state/history check-in endpoints and other endpoints are not implemented yet.
+User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), current check-in state as `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and check-in history as `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)). Password reset and other endpoints are not implemented yet.
 
 ## Testing
 
@@ -492,7 +593,7 @@ go test -v ./internal/session
 go test -v ./internal/checkin
 ```
 
-`internal/auth` covers password validation/hashing/verification, recovery code and access token generation/hashing. `internal/checkin` covers check-in status and cooldown parsing/validation and the check-and-insert repository. Registration handler tests, login handler tests, check-in handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
+`internal/auth` covers password validation/hashing/verification, recovery code and access token generation/hashing. `internal/checkin` covers check-in status, cooldown and history limit/cursor validation and the check-in repository. Registration handler tests, login handler tests, check-in handler tests, check-in read handler tests and authentication middleware tests use `httptest` with stub dependencies, so they need no database; integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. Integration tests use a per-test timeout of 30 seconds (`migrationTestTimeout`):
 
 ```powershell
 go test -run 'TestRegister|TestLogin|TestAuthMiddleware' -v .
@@ -508,10 +609,18 @@ go test -run 'TestCheckInHandler|TestCheckInCooldown' -v .
 go test -race -run 'TestCheckInCooldown|TestCheckInRepository' -v .
 ```
 
+Current check-in state and history tests (handler, cursor and query unit tests need no database; repository read and endpoint integration tests need `TEST_DB_*`):
+
+```powershell
+go test -run 'TestCurrentCheckIn|TestCheckInHistory|TestCheckInCursor|TestParseHistoryLimit|TestParseCheckInHistoryQuery' -v .
+go test -run 'TestCheckInRepositoryLatest|TestCheckInRepositoryListByUser|TestCheckInsReadIntegration' -v .
+go test -race -run 'TestCheckInsReadIntegration' -v .
+```
+
 Migration, repository, check-in, registration, login and middleware integration tests use the same `TEST_DB_*` variables and throwaway databases as the migration tests above:
 
 ```powershell
-go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration|TestCheckInCooldown|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
+go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestCheckInRepository|TestCheckInsIntegration|TestCheckInCooldown|TestCheckInsReadIntegration|TestUserRepository|TestSessionRepository|TestRegisterIntegration|TestLoginIntegration|TestMiddlewareIntegration' -v .
 ```
 
 Without `TEST_DB_*`, tests that need a database are skipped.
