@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 
 	"truscheck/internal/auth"
+	"truscheck/internal/config"
+	"truscheck/internal/db/dbtest"
 )
 
 func registerLoginTestUser(t *testing.T, handler http.Handler, username, password string) uuid.UUID {
@@ -46,14 +48,14 @@ func registerLoginTestUser(t *testing.T, handler http.Handler, username, passwor
 }
 
 func TestLoginIntegrationSuccess(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const (
 		rawPassword  = "  Integr4t10n Pass  "
@@ -167,7 +169,7 @@ func TestLoginIntegrationSuccess(t *testing.T) {
 		t.Error("persisted created_at is zero")
 	}
 
-	if got := countSessionsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
 		t.Errorf("sessions row count = %d, want 1", got)
 	}
 
@@ -203,14 +205,14 @@ func TestLoginIntegrationSuccess(t *testing.T) {
 }
 
 func TestLoginIntegrationInvalidCredentials(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const (
 		rawPassword  = "  CredP4ssword  "
@@ -247,7 +249,7 @@ func TestLoginIntegrationInvalidCredentials(t *testing.T) {
 		t.Errorf("body = %q, want invalid request error", invalidResponse.Body.String())
 	}
 
-	if got := countSessionsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 0 {
 		t.Errorf("sessions row count = %d, want 0", got)
 	}
 
@@ -266,14 +268,14 @@ func TestLoginIntegrationInvalidCredentials(t *testing.T) {
 }
 
 func TestLoginIntegrationDatabaseFailure(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, defaultCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	pool.Close()
 
@@ -304,7 +306,7 @@ func TestLoginIntegrationDatabaseFailure(t *testing.T) {
 		"closed pool", cfg.Host, cfg.Name, passwordMark, rawPassword, "fail_login_user",
 		"password_hash", "token_hash")
 
-	if got := countSessionsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 0 {
 		t.Errorf("sessions row count = %d, want 0", got)
 	}
 
