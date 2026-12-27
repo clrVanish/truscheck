@@ -1,4 +1,4 @@
-package main
+package db_test
 
 import (
 	"context"
@@ -7,15 +7,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"truscheck/internal/db/dbtest"
 )
 
 func TestCheckInsMigrationUpSchema(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	results, err := provider.Up(ctx)
 	if err != nil {
@@ -32,7 +34,7 @@ func TestCheckInsMigrationUpSchema(t *testing.T) {
 		}
 	}
 
-	if !migrationTableExists(t, db, "check_ins") {
+	if !dbtest.TableExists(t, db, "check_ins") {
 		t.Fatal("check_ins table does not exist after Up()")
 	}
 
@@ -55,19 +57,19 @@ func TestCheckInsMigrationUpSchema(t *testing.T) {
 }
 
 func TestCheckInsMigrationConstraints(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
 
 	const userID = "00000000-0000-0000-0000-000000000001"
-	if err := insertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
 
@@ -89,7 +91,7 @@ func TestCheckInsMigrationConstraints(t *testing.T) {
 		t.Fatalf("insert second check-in row: %v", err)
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count = %d, want 2", got)
 	}
 
@@ -97,46 +99,46 @@ func TestCheckInsMigrationConstraints(t *testing.T) {
 	assertUniqueViolation(t, err, "check_ins_pkey")
 
 	err = insertCheckInRow(ctx, db, "00000000-0000-0000-0000-000000000103", "00000000-0000-0000-0000-000000000099", "wearing_underwear")
-	assertPgError(t, err, "23503", "check_ins_user_id_fkey")
+	dbtest.AssertPgError(t, err, "23503", "check_ins_user_id_fkey")
 
 	err = insertCheckInRow(ctx, db, "00000000-0000-0000-0000-000000000104", userID, "wearing_socks")
-	assertPgError(t, err, "23514", "check_ins_status_check")
+	dbtest.AssertPgError(t, err, "23514", "check_ins_status_check")
 
 	err = insertCheckInRow(ctx, db, "00000000-0000-0000-0000-000000000105", userID, "Wearing_Underwear")
-	assertPgError(t, err, "23514", "check_ins_status_check")
+	dbtest.AssertPgError(t, err, "23514", "check_ins_status_check")
 
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after rejected inserts = %d, want 2", got)
 	}
 
 	_, err = db.ExecContext(ctx, "DELETE FROM users WHERE id = $1::uuid", userID)
-	assertPgError(t, err, "23503", "check_ins_user_id_fkey")
+	dbtest.AssertPgError(t, err, "23503", "check_ins_user_id_fkey")
 
-	if got := countCheckInsRows(t, ctx, db); got != 2 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
 		t.Errorf("check_ins row count after restricted user delete = %d, want 2", got)
 	}
-	if got := countUsersRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountUsersRows(t, ctx, db); got != 1 {
 		t.Errorf("users row count after restricted user delete = %d, want 1", got)
 	}
 }
 
 func TestCheckInsMigrationDown(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
 
 	const userID = "00000000-0000-0000-0000-000000000001"
-	if err := insertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, userID, "alice", "hash-1", "recovery-hash-1"); err != nil {
 		t.Fatalf("insert users row: %v", err)
 	}
-	if err := insertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z"); err != nil {
+	if err := dbtest.InsertSessionRow(ctx, db, userID, "token-hash-1", "2026-12-27T12:00:00Z"); err != nil {
 		t.Fatalf("insert session row: %v", err)
 	}
 	if err := insertCheckInRow(ctx, db, "00000000-0000-0000-0000-000000000101", userID, "wearing_underwear"); err != nil {
@@ -153,19 +155,19 @@ func TestCheckInsMigrationDown(t *testing.T) {
 	if got := gooseLatestAppliedVersion(t, db); got != 3 {
 		t.Errorf("latest applied version after Down() = %d, want 3", got)
 	}
-	if migrationTableExists(t, db, "check_ins") {
+	if dbtest.TableExists(t, db, "check_ins") {
 		t.Error("check_ins table still exists after 00004 Down()")
 	}
-	if !migrationTableExists(t, db, "users") {
+	if !dbtest.TableExists(t, db, "users") {
 		t.Fatal("users table does not exist after 00004 Down()")
 	}
-	if !migrationTableExists(t, db, "sessions") {
+	if !dbtest.TableExists(t, db, "sessions") {
 		t.Fatal("sessions table does not exist after 00004 Down()")
 	}
-	if got := countUsersRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountUsersRows(t, ctx, db); got != 1 {
 		t.Errorf("users row count after 00004 Down() = %d, want 1", got)
 	}
-	if got := countSessionsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
 		t.Errorf("sessions row count after 00004 Down() = %d, want 1", got)
 	}
 
@@ -175,10 +177,10 @@ func TestCheckInsMigrationDown(t *testing.T) {
 	if got := gooseLatestAppliedVersion(t, db); got != 0 {
 		t.Errorf("latest applied version after DownTo(0) = %d, want 0", got)
 	}
-	if migrationTableExists(t, db, "sessions") {
+	if dbtest.TableExists(t, db, "sessions") {
 		t.Error("sessions table still exists after DownTo(0)")
 	}
-	if migrationTableExists(t, db, "users") {
+	if dbtest.TableExists(t, db, "users") {
 		t.Error("users table still exists after DownTo(0)")
 	}
 }
@@ -293,14 +295,4 @@ func insertCheckInRow(ctx context.Context, db *sql.DB, id, userID, status string
 		VALUES ($1::uuid, $2::uuid, $3)
 	`, id, userID, status)
 	return err
-}
-
-func countCheckInsRows(t *testing.T, ctx context.Context, db *sql.DB) int {
-	t.Helper()
-
-	var count int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM check_ins").Scan(&count); err != nil {
-		t.Fatalf("count check_ins rows: %v", err)
-	}
-	return count
 }
