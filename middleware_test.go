@@ -394,7 +394,7 @@ func TestUserIDFromContextAbsent(t *testing.T) {
 func TestPublicRoutesDoNotRequireAuthorization(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, discardLogger())
+	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
 
 	t.Run("health", func(t *testing.T) {
 		t.Parallel()
