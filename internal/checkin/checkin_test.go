@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -126,48 +127,98 @@ func TestValidateCreateParams(t *testing.T) {
 		{
 			name: "valid wearing underwear",
 			params: CreateCheckInParams{
-				UserID: validUserID,
-				Status: StatusWearingUnderwear,
+				UserID:   validUserID,
+				Status:   StatusWearingUnderwear,
+				Cooldown: time.Hour,
 			},
 		},
 		{
 			name: "valid not wearing underwear",
 			params: CreateCheckInParams{
-				UserID: validUserID,
-				Status: StatusNotWearingUnderwear,
+				UserID:   validUserID,
+				Status:   StatusNotWearingUnderwear,
+				Cooldown: time.Hour,
 			},
 		},
 		{
 			name: "nil user id",
 			params: CreateCheckInParams{
-				UserID: uuid.Nil,
-				Status: StatusWearingUnderwear,
+				UserID:   uuid.Nil,
+				Status:   StatusWearingUnderwear,
+				Cooldown: time.Hour,
 			},
 			wantErr: ErrInvalidUserID,
 		},
 		{
 			name: "empty status",
 			params: CreateCheckInParams{
-				UserID: validUserID,
-				Status: "",
+				UserID:   validUserID,
+				Status:   "",
+				Cooldown: time.Hour,
 			},
 			wantErr: ErrInvalidStatus,
 		},
 		{
 			name: "unknown status",
 			params: CreateCheckInParams{
-				UserID: validUserID,
-				Status: "wearing_socks",
+				UserID:   validUserID,
+				Status:   "wearing_socks",
+				Cooldown: time.Hour,
 			},
 			wantErr: ErrInvalidStatus,
 		},
 		{
 			name: "nil user id and invalid status validates user id first",
 			params: CreateCheckInParams{
-				UserID: uuid.Nil,
-				Status: "wearing_socks",
+				UserID:   uuid.Nil,
+				Status:   "wearing_socks",
+				Cooldown: time.Hour,
 			},
 			wantErr: ErrInvalidUserID,
+		},
+		{
+			name: "zero cooldown",
+			params: CreateCheckInParams{
+				UserID:   validUserID,
+				Status:   StatusWearingUnderwear,
+				Cooldown: 0,
+			},
+			wantErr: ErrInvalidCooldown,
+		},
+		{
+			name: "negative cooldown",
+			params: CreateCheckInParams{
+				UserID:   validUserID,
+				Status:   StatusWearingUnderwear,
+				Cooldown: -time.Second,
+			},
+			wantErr: ErrInvalidCooldown,
+		},
+		{
+			name: "nil user id and zero cooldown validates user id first",
+			params: CreateCheckInParams{
+				UserID:   uuid.Nil,
+				Status:   StatusWearingUnderwear,
+				Cooldown: 0,
+			},
+			wantErr: ErrInvalidUserID,
+		},
+		{
+			name: "invalid status and zero cooldown validates status first",
+			params: CreateCheckInParams{
+				UserID:   validUserID,
+				Status:   "wearing_socks",
+				Cooldown: 0,
+			},
+			wantErr: ErrInvalidStatus,
+		},
+		{
+			name: "minimum positive cooldown",
+			params: CreateCheckInParams{
+				UserID:   validUserID,
+				Status:   StatusWearingUnderwear,
+				Cooldown: time.Nanosecond,
+			},
 		},
 	}
 
@@ -186,5 +237,32 @@ func TestValidateCreateParams(t *testing.T) {
 				t.Fatalf("validateCreateParams() error = %v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestCooldownError(t *testing.T) {
+	t.Parallel()
+
+	err := error(&CooldownError{RetryAfter: 90 * time.Second})
+
+	if !errors.Is(err, ErrCooldownActive) {
+		t.Errorf("errors.Is(cooldown error, ErrCooldownActive) = false, want true")
+	}
+
+	var cooldownErr *CooldownError
+	if !errors.As(err, &cooldownErr) {
+		t.Fatalf("errors.As(cooldown error, **CooldownError) = false, want true")
+	}
+
+	if cooldownErr.RetryAfter != 90*time.Second {
+		t.Errorf("CooldownError.RetryAfter = %s, want %s", cooldownErr.RetryAfter, 90*time.Second)
+	}
+
+	message := err.Error()
+	if !strings.Contains(message, "check-in cooldown active") {
+		t.Errorf("CooldownError.Error() = %q, want it to contain %q", message, "check-in cooldown active")
+	}
+	if !strings.Contains(message, "1m30s") {
+		t.Errorf("CooldownError.Error() = %q, want it to contain %q", message, "1m30s")
 	}
 }
