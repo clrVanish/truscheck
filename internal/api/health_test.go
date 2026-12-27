@@ -1,10 +1,12 @@
-package main
+package api
 
 import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"truscheck/internal/config"
 )
 
 func TestHealthHandler(t *testing.T) {
@@ -42,7 +44,7 @@ func TestHealthHandler(t *testing.T) {
 		},
 	}
 
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,7 +73,7 @@ func TestHealthHandler(t *testing.T) {
 }
 
 func TestHealthHandlerMethodNotAllowedHeader(t *testing.T) {
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	request := httptest.NewRequest(http.MethodPost, healthPath, nil)
 	response := httptest.NewRecorder()
