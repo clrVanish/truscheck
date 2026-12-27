@@ -28,6 +28,18 @@ const (
 	argon2KeyLength   uint32 = 32
 )
 
+// maxConcurrentArgon2 limits simultaneous Argon2id computations so parallel
+// authentication requests cannot exhaust memory (each hash uses ~64 MiB) or CPU.
+const maxConcurrentArgon2 = 4
+
+var argon2Slots = make(chan struct{}, maxConcurrentArgon2)
+
+func acquireArgon2Slot() func() {
+	argon2Slots <- struct{}{}
+
+	return func() { <-argon2Slots }
+}
+
 var (
 	ErrInvalidPassword = errors.New("invalid password")
 	ErrMalformedHash   = errors.New("malformed password hash")
@@ -65,6 +77,9 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+
+	release := acquireArgon2Slot()
+	defer release()
 
 	derived := argon2.IDKey([]byte(password), params.salt, params.time, params.memory, params.threads, uint32(len(params.key)))
 
@@ -164,6 +179,9 @@ func hashSecret(secret, label string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("generate %s salt: %w", label, err)
 	}
+
+	release := acquireArgon2Slot()
+	defer release()
 
 	key := argon2.IDKey([]byte(secret), salt, argon2Iterations, argon2Memory, argon2Parallelism, argon2KeyLength)
 
