@@ -108,7 +108,7 @@ func TestCheckInsIntegrationCreate(t *testing.T) {
 	db, pool := newRepositoryTestEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	const (
 		username    = "integ_checkin_user"
@@ -186,7 +186,7 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 	db, pool := newRepositoryTestEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	const rawPassword = "  RepeatP4ss  "
 	userID := registerLoginTestUser(t, handler, "repeat_checkin_user", rawPassword)
@@ -199,19 +199,30 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 		t.Fatalf("first status = %q, want %q", first.status, "not_wearing_underwear")
 	}
 
-	var (
-		firstUserID    string
-		firstStatus    string
-		firstCreatedAt time.Time
-	)
-	err := db.QueryRowContext(ctx, `
-		SELECT user_id::text, status, created_at
-		FROM check_ins
-		WHERE id = $1::uuid
-	`, first.id.String()).Scan(&firstUserID, &firstStatus, &firstCreatedAt)
-	if err != nil {
-		t.Fatalf("query first check-in: %v", err)
+	readFirstRow := func() (string, string, time.Time) {
+		t.Helper()
+
+		var (
+			rowUserID    string
+			rowStatus    string
+			rowCreatedAt time.Time
+		)
+		err := db.QueryRowContext(ctx, `
+			SELECT user_id::text, status, created_at
+			FROM check_ins
+			WHERE id = $1::uuid
+		`, first.id.String()).Scan(&rowUserID, &rowStatus, &rowCreatedAt)
+		if err != nil {
+			t.Fatalf("query first check-in: %v", err)
+		}
+
+		return rowUserID, rowStatus, rowCreatedAt
 	}
+
+	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+		t.Fatalf("age check-ins before second create: %v", err)
+	}
+	baselineUserID, baselineStatus, baselineCreatedAt := readFirstRow()
 
 	secondResponse := httptest.NewRecorder()
 	handler.ServeHTTP(secondResponse, newCheckInIntegrationRequest(token, `{"status":"not_wearing_underwear"}`))
@@ -223,6 +234,17 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 		t.Errorf("second id = %v, want different from first %v", second.id, first.id)
 	}
 
+	afterSecondUserID, afterSecondStatus, afterSecondCreatedAt := readFirstRow()
+	if afterSecondUserID != baselineUserID || afterSecondStatus != baselineStatus || !afterSecondCreatedAt.Equal(baselineCreatedAt) {
+		t.Errorf("first check-in changed after second create: got (%q, %q, %v), want (%q, %q, %v)",
+			afterSecondUserID, afterSecondStatus, afterSecondCreatedAt, baselineUserID, baselineStatus, baselineCreatedAt)
+	}
+
+	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+		t.Fatalf("age check-ins before third create: %v", err)
+	}
+	baselineUserID, baselineStatus, baselineCreatedAt = readFirstRow()
+
 	thirdResponse := httptest.NewRecorder()
 	handler.ServeHTTP(thirdResponse, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
 	third := decodeCheckInCreatedResponse(t, thirdResponse)
@@ -233,22 +255,10 @@ func TestCheckInsIntegrationEachCheckInIsNewRow(t *testing.T) {
 		t.Errorf("third id = %v, want different from first %v and second %v", third.id, first.id, second.id)
 	}
 
-	var (
-		againUserID    string
-		againStatus    string
-		againCreatedAt time.Time
-	)
-	err = db.QueryRowContext(ctx, `
-		SELECT user_id::text, status, created_at
-		FROM check_ins
-		WHERE id = $1::uuid
-	`, first.id.String()).Scan(&againUserID, &againStatus, &againCreatedAt)
-	if err != nil {
-		t.Fatalf("query first check-in after later creates: %v", err)
-	}
-	if againUserID != firstUserID || againStatus != firstStatus || !againCreatedAt.Equal(firstCreatedAt) {
-		t.Errorf("first check-in changed after later creates: got (%q, %q, %v), want (%q, %q, %v)",
-			againUserID, againStatus, againCreatedAt, firstUserID, firstStatus, firstCreatedAt)
+	afterThirdUserID, afterThirdStatus, afterThirdCreatedAt := readFirstRow()
+	if afterThirdUserID != baselineUserID || afterThirdStatus != baselineStatus || !afterThirdCreatedAt.Equal(baselineCreatedAt) {
+		t.Errorf("first check-in changed after third create: got (%q, %q, %v), want (%q, %q, %v)",
+			afterThirdUserID, afterThirdStatus, afterThirdCreatedAt, baselineUserID, baselineStatus, baselineCreatedAt)
 	}
 
 	if got := countCheckInsRows(t, ctx, db); got != 3 {
@@ -274,7 +284,7 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 	db, pool := newRepositoryTestEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, NewLogger(slog.LevelInfo, &logs))
+	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	const (
 		usernameA    = "owner_checkin_a"
@@ -292,6 +302,10 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 	wearing := decodeCheckInCreatedResponse(t, wearingResponse)
 	if wearing.status != "wearing_underwear" {
 		t.Errorf("wearing status = %q, want %q", wearing.status, "wearing_underwear")
+	}
+
+	if err := setUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
+		t.Fatalf("age check-ins before second create: %v", err)
 	}
 
 	notWearingResponse := httptest.NewRecorder()
@@ -335,6 +349,10 @@ func TestCheckInsIntegrationValidationAndOwnership(t *testing.T) {
 		t.Errorf("check_ins row count after created_at body = %d, want 2", got)
 	}
 
+	if err := setUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
+		t.Fatalf("age check-ins before spoofed create: %v", err)
+	}
+
 	spoofedRequest := newCheckInIntegrationRequest(tokenA, `{"status":"wearing_underwear"}`)
 	spoofedRequest.URL.RawQuery = "user_id=" + userBID.String()
 	spoofedRequest.Header.Set("X-User-ID", userBID.String())
@@ -372,7 +390,7 @@ func TestCheckInsIntegrationRequiresAuth(t *testing.T) {
 	ctx := migrationTestContext(t)
 	db, pool := newRepositoryTestEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, discardLogger())
+	handler := newHandler(pool, testCheckInCooldown, discardLogger())
 
 	unknownToken, err := auth.GenerateToken()
 	if err != nil {
@@ -435,7 +453,7 @@ func TestCheckInsIntegrationDatabaseFailure(t *testing.T) {
 
 	var logs bytes.Buffer
 	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, logger)
+	handler := newHandler(pool, testCheckInCooldown, logger)
 
 	const (
 		username    = "fail_checkin_user"
@@ -464,13 +482,16 @@ func TestCheckInsIntegrationDatabaseFailure(t *testing.T) {
 		session.NewRepository(pool),
 		time.Now,
 		logger,
-		newCheckInHandler(checkin.NewRepository(closedPool), logger),
+		newCheckInHandler(checkin.NewRepository(closedPool), testCheckInCooldown, logger),
 	)
 
 	response := httptest.NewRecorder()
 	protected.ServeHTTP(response, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
 
 	assertCheckInJSONError(t, response, http.StatusInternalServerError, "internal server error")
+	if got := response.Header().Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After = %q, want empty on 500", got)
+	}
 	assertNoSecretLeaks(t, response.Body.String(),
 		"closed pool", cfg.Host, cfg.Name, dbName,
 		token, auth.HashToken(token), rawPassword, passMark, username, "wearing_underwear")
