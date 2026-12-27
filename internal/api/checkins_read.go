@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"context"
@@ -30,23 +30,27 @@ type checkInHistoryResponse struct {
 }
 
 type currentCheckInResponse struct {
-	ID        *string    `json:"id"`
-	Status    *string    `json:"status"`
-	CreatedAt *time.Time `json:"created_at"`
+	ID               *string    `json:"id"`
+	Status           *string    `json:"status"`
+	CreatedAt        *time.Time `json:"created_at"`
+	NextAllowedAt    *time.Time `json:"next_allowed_at"`
+	RemainingSeconds int64      `json:"remaining_seconds"`
 }
 
 type checkInLatestFinder interface {
-	Latest(context.Context, uuid.UUID) (checkin.CheckIn, error)
+	Latest(context.Context, uuid.UUID, time.Duration) (checkin.LatestState, error)
 }
 
 type currentCheckInHandler struct {
 	checkIns checkInLatestFinder
+	cooldown time.Duration
 	logger   *slog.Logger
 }
 
-func newCurrentCheckInHandler(checkIns checkInLatestFinder, logger *slog.Logger) http.Handler {
+func newCurrentCheckInHandler(checkIns checkInLatestFinder, cooldown time.Duration, logger *slog.Logger) http.Handler {
 	return &currentCheckInHandler{
 		checkIns: checkIns,
+		cooldown: cooldown,
 		logger:   logger,
 	}
 }
@@ -67,7 +71,7 @@ func (h *currentCheckInHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), requestDBTimeout)
 	defer cancel()
 
-	latest, err := h.checkIns.Latest(ctx, userID)
+	state, err := h.checkIns.Latest(ctx, userID, h.cooldown)
 	if err != nil {
 		if errors.Is(err, checkin.ErrNotFound) {
 			writeJSON(w, http.StatusOK, currentCheckInResponse{})
@@ -78,15 +82,23 @@ func (h *currentCheckInHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	id := latest.ID.String()
-	status := string(latest.Status)
-	createdAt := latest.CreatedAt.UTC()
+	id := state.CheckIn.ID.String()
+	status := string(state.CheckIn.Status)
+	createdAt := state.CheckIn.CreatedAt.UTC()
 
-	writeJSON(w, http.StatusOK, currentCheckInResponse{
+	response := currentCheckInResponse{
 		ID:        &id,
 		Status:    &status,
 		CreatedAt: &createdAt,
-	})
+	}
+
+	if state.Remaining > 0 {
+		nextAllowedAt := createdAt.Add(h.cooldown)
+		response.NextAllowedAt = &nextAllowedAt
+		response.RemainingSeconds = ceilSeconds(state.Remaining)
+	}
+
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *currentCheckInHandler) writeServerError(w http.ResponseWriter, err error) {
