@@ -4,10 +4,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"truscheck/internal/auth"
+	"truscheck/internal/session"
 	"truscheck/internal/user"
 )
 
@@ -24,6 +26,7 @@ func newHandler(pool *pgxpool.Pool, logger *slog.Logger) http.Handler {
 
 	mux.HandleFunc("GET "+healthPath, HealthHandler)
 	mux.Handle("POST "+registerPath, newRegisterHandler(user.NewRepository(pool), auth.GenerateRecoveryCode, auth.HashPassword, auth.HashRecoveryCode, logger))
+	mux.Handle("POST "+loginPath, newLoginHandler(user.NewRepository(pool), session.NewRepository(pool), auth.GenerateToken, auth.HashToken, auth.VerifyPassword, time.Now, logger))
 
 	return mux
 }
