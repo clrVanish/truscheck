@@ -16,9 +16,21 @@ const (
 )
 
 var (
-	ErrInvalidStatus = errors.New("invalid check-in status")
-	ErrInvalidUserID = errors.New("invalid check-in user id")
+	ErrInvalidStatus   = errors.New("invalid check-in status")
+	ErrInvalidUserID   = errors.New("invalid check-in user id")
+	ErrInvalidCooldown = errors.New("invalid check-in cooldown")
+	ErrCooldownActive  = errors.New("check-in cooldown active")
 )
+
+type CooldownError struct {
+	RetryAfter time.Duration
+}
+
+func (e *CooldownError) Error() string {
+	return fmt.Sprintf("%s: retry after %s", ErrCooldownActive, e.RetryAfter)
+}
+
+func (e *CooldownError) Unwrap() error { return ErrCooldownActive }
 
 type CheckIn struct {
 	ID        uuid.UUID
@@ -28,8 +40,9 @@ type CheckIn struct {
 }
 
 type CreateCheckInParams struct {
-	UserID uuid.UUID
-	Status Status
+	UserID   uuid.UUID
+	Status   Status
+	Cooldown time.Duration
 }
 
 func ParseStatus(raw string) (Status, error) {
@@ -49,6 +62,10 @@ func validateCreateParams(params CreateCheckInParams) error {
 
 	if _, err := ParseStatus(string(params.Status)); err != nil {
 		return err
+	}
+
+	if params.Cooldown <= 0 {
+		return fmt.Errorf("%w: must be positive", ErrInvalidCooldown)
 	}
 
 	return nil
