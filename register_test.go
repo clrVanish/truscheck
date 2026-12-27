@@ -369,7 +369,7 @@ func TestRegisterHandlerRejectsInvalidRequests(t *testing.T) {
 func TestRegisterRouteMethodAndNotFound(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, discardLogger())
+	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
 
 	t.Run("method not allowed", func(t *testing.T) {
 		t.Parallel()
