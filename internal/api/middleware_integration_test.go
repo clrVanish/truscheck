@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 
 	"truscheck/internal/auth"
+	"truscheck/internal/config"
+	"truscheck/internal/db/dbtest"
 	"truscheck/internal/session"
 )
 
@@ -41,15 +43,15 @@ func loginIntegrationToken(t *testing.T, handler http.Handler, username, passwor
 }
 
 func TestMiddlewareIntegrationLoginToken(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, defaultCheckInCooldown, logger)
+	logger := newTestLogger(slog.LevelInfo, &logs)
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, logger)
 
 	const (
 		rawPassword = "  MiddleP4ss  "
@@ -101,14 +103,14 @@ func TestMiddlewareIntegrationLoginToken(t *testing.T) {
 }
 
 func TestMiddlewareIntegrationRejectsUnknownAndMalformed(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	logger := NewLogger(slog.LevelInfo, &logs)
+	logger := newTestLogger(slog.LevelInfo, &logs)
 
 	unknownToken, err := auth.GenerateToken()
 	if err != nil {
@@ -154,22 +156,22 @@ func TestMiddlewareIntegrationRejectsUnknownAndMalformed(t *testing.T) {
 	if recorder.calls != 0 {
 		t.Errorf("protected handler calls = %d, want none", recorder.calls)
 	}
-	if got := countSessionsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 0 {
 		t.Errorf("sessions row count = %d, want 0", got)
 	}
 	assertNoSecretLeaks(t, logs.String(), unknownToken, auth.HashToken(unknownToken))
 }
 
 func TestMiddlewareIntegrationRejectsExpired(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, defaultCheckInCooldown, logger)
+	logger := newTestLogger(slog.LevelInfo, &logs)
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, logger)
 
 	const rawPassword = "  ExpiredP4ss  "
 	userID := registerLoginTestUser(t, handler, "  Expired_User  ", rawPassword)
@@ -200,22 +202,22 @@ func TestMiddlewareIntegrationRejectsExpired(t *testing.T) {
 	if recorder.calls != 0 {
 		t.Errorf("protected handler calls = %d, want none", recorder.calls)
 	}
-	if got := countSessionsRows(t, ctx, db); got != 1 {
+	if got := dbtest.CountSessionsRows(t, ctx, db); got != 1 {
 		t.Errorf("sessions row count = %d, want 1", got)
 	}
 	assertNoSecretLeaks(t, logs.String(), token, auth.HashToken(token), rawPassword)
 }
 
 func TestMiddlewareIntegrationIgnoresUntrustedUserID(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	_, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	_, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	logger := NewLogger(slog.LevelInfo, &logs)
-	handler := newHandler(pool, defaultCheckInCooldown, logger)
+	logger := newTestLogger(slog.LevelInfo, &logs)
+	handler := NewHandler(pool, config.DefaultCheckInCooldown, logger)
 
 	const rawPassword = "  TrustedP4ss  "
 	userID := registerLoginTestUser(t, handler, "  Trusted_User  ", rawPassword)
@@ -247,13 +249,13 @@ func TestMiddlewareIntegrationIgnoresUntrustedUserID(t *testing.T) {
 }
 
 func TestMiddlewareIntegrationDatabaseFailure(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	_, pool := newRepositoryTestEnv(t, migrationTestContext(t), cfg)
+	_, pool := dbtest.NewRepositoryEnv(t, dbtest.Context(t), cfg)
 
 	var logs bytes.Buffer
-	logger := NewLogger(slog.LevelInfo, &logs)
+	logger := newTestLogger(slog.LevelInfo, &logs)
 
 	pool.Close()
 
