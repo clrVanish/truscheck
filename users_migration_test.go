@@ -84,12 +84,12 @@ func TestUsersMigration00002UpDeletesExistingUsers(t *testing.T) {
 		t.Fatalf("insert legacy users row: %v", err)
 	}
 
-	results, err := provider.Up(ctx)
+	results, err := provider.UpTo(ctx, 2)
 	if err != nil {
-		t.Fatalf("Up() error = %v", err)
+		t.Fatalf("UpTo(2) error = %v", err)
 	}
 	if len(results) != 1 || results[0].Source.Version != 2 {
-		t.Fatalf("Up() results = %+v, want only migration version 2 applied", results)
+		t.Fatalf("UpTo(2) results = %+v, want only migration version 2 applied", results)
 	}
 
 	if got := gooseLatestAppliedVersion(t, db); got != 2 {
@@ -122,8 +122,8 @@ func TestUsersMigration00002DownRestoresSchema(t *testing.T) {
 	if err := insertLegacyUsersRow(ctx, db, "00000000-0000-0000-0000-000000000001", "alice", "alice@example.com", "hash-1"); err != nil {
 		t.Fatalf("insert legacy users row: %v", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("Up() error = %v", err)
+	if _, err := provider.UpTo(ctx, 2); err != nil {
+		t.Fatalf("UpTo(2) error = %v", err)
 	}
 
 	result, err := provider.Down(ctx)
@@ -208,14 +208,23 @@ func assertUsersColumns00002(t *testing.T, ctx context.Context, db *sql.DB) {
 func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB, want map[string]usersColumnExpectation) {
 	t.Helper()
 
+	got := assertTableColumns(t, ctx, db, "users", want)
+	if _, ok := got["password"]; ok {
+		t.Error("users table has plaintext password column")
+	}
+}
+
+func assertTableColumns(t *testing.T, ctx context.Context, db *sql.DB, table string, want map[string]usersColumnExpectation) map[string]struct{} {
+	t.Helper()
+
 	rows, err := db.QueryContext(ctx, `
 		SELECT column_name, data_type, is_nullable, column_default
 		FROM information_schema.columns
-		WHERE table_schema = 'public' AND table_name = 'users'
+		WHERE table_schema = 'public' AND table_name = $1
 		ORDER BY ordinal_position
-	`)
+	`, table)
 	if err != nil {
-		t.Fatalf("query users columns: %v", err)
+		t.Fatalf("query %s columns: %v", table, err)
 	}
 	defer rows.Close()
 
@@ -231,17 +240,21 @@ func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB, want map[
 		var name string
 		var info columnInfo
 		if err := rows.Scan(&name, &info.dataType, &info.nullable, &info.defaultVal); err != nil {
-			t.Fatalf("scan users column: %v", err)
+			t.Fatalf("scan %s column: %v", table, err)
 		}
 		got[name] = info
 		order = append(order, name)
 	}
 	if err := rows.Err(); err != nil {
-		t.Fatalf("iterate users columns: %v", err)
+		t.Fatalf("iterate %s columns: %v", table, err)
 	}
 
 	if len(got) != len(want) {
-		t.Fatalf("users columns = %v, want exactly %d columns: %v", order, len(want), want)
+		t.Fatalf("%s columns = %v, want exactly %d columns: %v", table, order, len(want), want)
+	}
+	gotNames := make(map[string]struct{}, len(got))
+	for name := range got {
+		gotNames[name] = struct{}{}
 	}
 	for name, w := range want {
 		g, ok := got[name]
@@ -263,9 +276,8 @@ func assertUsersColumns(t *testing.T, ctx context.Context, db *sql.DB, want map[
 			t.Errorf("column %q default = %q, want no default", name, g.defaultVal.String)
 		}
 	}
-	if _, ok := got["password"]; ok {
-		t.Error("users table has plaintext password column")
-	}
+
+	return gotNames
 }
 
 func assertUsersPrimaryKey(t *testing.T, ctx context.Context, db *sql.DB) {
