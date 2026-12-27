@@ -12,20 +12,29 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"truscheck/internal/api"
+	"truscheck/internal/config"
+	"truscheck/internal/db"
 )
 
 const (
 	shutdownTimeout  = 5 * time.Second
 	dbConnectTimeout = 5 * time.Second
+
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 15 * time.Second
+	idleTimeout       = 60 * time.Second
 )
 
 func run(
 	ctx context.Context,
 	listen func(string, string) (net.Listener, error),
-	openDB func(context.Context, dbConfig) (*pgxpool.Pool, error),
+	openDB func(context.Context, config.DBConfig) (*pgxpool.Pool, error),
 	output io.Writer,
 ) error {
-	cfg, err := loadConfig()
+	cfg, err := config.Load()
 	if err != nil {
 		logger := NewLogger(slog.LevelError, output)
 		logger.Error("failed to load configuration", "error", err)
@@ -50,7 +59,7 @@ func run(
 		"name", cfg.DB.Name,
 	)
 
-	handler := newHandler(pool, cfg.CheckInCooldown, logger)
+	handler := api.NewHandler(pool, cfg.CheckInCooldown, logger)
 
 	listener, err := listen("tcp", cfg.Addr)
 	if err != nil {
@@ -58,14 +67,22 @@ func run(
 		return err
 	}
 
-	server := &http.Server{
-		Addr:    cfg.Addr,
-		Handler: handler,
-	}
+	server := newHTTPServer(cfg.Addr, handler)
 
 	logger.Info("starting HTTP server", "addr", cfg.Addr)
 
 	return runServer(ctx, server, listener, shutdownTimeout, logger)
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+	}
 }
 
 func main() {
@@ -76,7 +93,7 @@ func main() {
 	)
 	defer stop()
 
-	if err := run(ctx, net.Listen, newDBPool, os.Stdout); err != nil {
+	if err := run(ctx, net.Listen, db.NewPool, os.Stdout); err != nil {
 		os.Exit(1)
 	}
 }
