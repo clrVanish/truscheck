@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +22,7 @@ import (
 const (
 	testCheckInTokenMarker    = "checkin-token-marker"
 	testCheckInPasswordMarker = "checkin-password-marker"
+	testCheckInCooldown       = time.Hour
 )
 
 var (
@@ -80,6 +82,16 @@ func assertCheckInJSONError(t *testing.T, response *httptest.ResponseRecorder, w
 	}
 }
 
+func assertCheckInCooldownError(t *testing.T, response *httptest.ResponseRecorder, wantRetryAfter string) {
+	t.Helper()
+
+	assertCheckInJSONError(t, response, http.StatusTooManyRequests, "check-in cooldown active")
+
+	if got := response.Header().Get("Retry-After"); got != wantRetryAfter {
+		t.Errorf("Retry-After = %q, want %q", got, wantRetryAfter)
+	}
+}
+
 func TestCheckInHandlerSuccess(t *testing.T) {
 	t.Parallel()
 
@@ -102,7 +114,7 @@ func TestCheckInHandlerSuccess(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 			request := newCheckInRequest(`{"status":"`+string(tc.status)+`"}`, "application/json", &testCheckInUserID)
 			request.Header.Set("Authorization", "Bearer "+testCheckInTokenMarker)
@@ -115,6 +127,9 @@ func TestCheckInHandlerSuccess(t *testing.T) {
 			}
 			if got := response.Header().Get("Content-Type"); got != "application/json" {
 				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			if got := response.Header().Get("Retry-After"); got != "" {
+				t.Errorf("Retry-After = %q, want empty on 201", got)
 			}
 
 			var payload map[string]any
@@ -157,7 +172,7 @@ func TestCheckInHandlerSuccess(t *testing.T) {
 			if len(stub.calls) != 1 {
 				t.Fatalf("creator calls = %d, want 1", len(stub.calls))
 			}
-			wantParams := checkin.CreateCheckInParams{UserID: testCheckInUserID, Status: tc.status}
+			wantParams := checkin.CreateCheckInParams{UserID: testCheckInUserID, Status: tc.status, Cooldown: testCheckInCooldown}
 			if stub.calls[0] != wantParams {
 				t.Errorf("creator params = %+v, want %+v", stub.calls[0], wantParams)
 			}
@@ -237,7 +252,7 @@ func TestCheckInHandlerRejectsInvalidRequests(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(tc.body, "application/json", &testCheckInUserID))
@@ -284,7 +299,7 @@ func TestCheckInHandlerContentType(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(`{"status":"wearing_underwear"}`, tc.contentType, &testCheckInUserID))
@@ -326,7 +341,7 @@ func TestCheckInHandlerBodyTooLarge(t *testing.T) {
 		CreatedAt: testCheckInCreatedAt,
 	}}
 	var logs bytes.Buffer
-	handler := newCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+	handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, newCheckInRequest(bigBody, "application/json", &testCheckInUserID))
@@ -367,7 +382,7 @@ func TestCheckInHandlerTrailingJSON(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(tc.body, "application/json", &testCheckInUserID))
@@ -419,7 +434,7 @@ func TestCheckInHandlerRequiresUserFromContext(t *testing.T) {
 				CreatedAt: testCheckInCreatedAt,
 			}}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(`{"status":"wearing_underwear"}`, "application/json", tc.userID))
@@ -453,12 +468,15 @@ func TestCheckInHandlerRepositoryError(t *testing.T) {
 
 			stub := &stubCheckInCreator{err: tc.err}
 			var logs bytes.Buffer
-			handler := newCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newCheckInRequest(`{"status":"wearing_underwear"}`, "application/json", &testCheckInUserID))
 
 			assertCheckInJSONError(t, response, http.StatusInternalServerError, "internal server error")
+			if got := response.Header().Get("Retry-After"); got != "" {
+				t.Errorf("Retry-After = %q, want empty on 500", got)
+			}
 			if len(stub.calls) != 1 {
 				t.Errorf("creator calls = %d, want 1", len(stub.calls))
 			}
@@ -488,10 +506,124 @@ func TestCheckInHandlerRepositoryError(t *testing.T) {
 	}
 }
 
+func TestCheckInHandlerCooldown(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		err            error
+		wantRetryAfter string
+	}{
+		{
+			name:           "zero retry after",
+			err:            &checkin.CooldownError{RetryAfter: 0},
+			wantRetryAfter: "1",
+		},
+		{
+			name:           "negative retry after",
+			err:            &checkin.CooldownError{RetryAfter: -5 * time.Second},
+			wantRetryAfter: "1",
+		},
+		{
+			name:           "sub-second retry after",
+			err:            &checkin.CooldownError{RetryAfter: time.Millisecond},
+			wantRetryAfter: "1",
+		},
+		{
+			name:           "exact one second",
+			err:            &checkin.CooldownError{RetryAfter: time.Second},
+			wantRetryAfter: "1",
+		},
+		{
+			name:           "one second and one millisecond",
+			err:            &checkin.CooldownError{RetryAfter: time.Second + time.Millisecond},
+			wantRetryAfter: "2",
+		},
+		{
+			name:           "one and a half seconds",
+			err:            &checkin.CooldownError{RetryAfter: 1500 * time.Millisecond},
+			wantRetryAfter: "2",
+		},
+		{
+			name:           "forty five seconds",
+			err:            &checkin.CooldownError{RetryAfter: 45 * time.Second},
+			wantRetryAfter: "45",
+		},
+		{
+			name:           "one hour",
+			err:            &checkin.CooldownError{RetryAfter: time.Hour},
+			wantRetryAfter: "3600",
+		},
+		{
+			name:           "ninety minutes",
+			err:            &checkin.CooldownError{RetryAfter: 90 * time.Minute},
+			wantRetryAfter: "5400",
+		},
+		{
+			name:           "wrapped cooldown error",
+			err:            fmt.Errorf("create check-in: %w", &checkin.CooldownError{RetryAfter: 45 * time.Second}),
+			wantRetryAfter: "45",
+		},
+		{
+			name:           "maximum duration",
+			err:            &checkin.CooldownError{RetryAfter: time.Duration(math.MaxInt64)},
+			wantRetryAfter: "9223372037",
+		},
+	}
+
+	statuses := []checkin.Status{checkin.StatusWearingUnderwear, checkin.StatusNotWearingUnderwear}
+
+	for _, tc := range tests {
+		for _, status := range statuses {
+			t.Run(tc.name+"/"+string(status), func(t *testing.T) {
+				t.Parallel()
+
+				stub := &stubCheckInCreator{err: tc.err}
+				var logs bytes.Buffer
+				handler := newCheckInHandler(stub, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+
+				body := `{"status":"` + string(status) + `"}`
+				request := newCheckInRequest(body, "application/json", &testCheckInUserID)
+				request.Header.Set("Authorization", "Bearer "+testCheckInTokenMarker)
+				response := httptest.NewRecorder()
+
+				handler.ServeHTTP(response, request)
+
+				assertCheckInCooldownError(t, response, tc.wantRetryAfter)
+
+				if len(stub.calls) != 1 {
+					t.Fatalf("creator calls = %d, want 1", len(stub.calls))
+				}
+				wantParams := checkin.CreateCheckInParams{
+					UserID:   testCheckInUserID,
+					Status:   status,
+					Cooldown: testCheckInCooldown,
+				}
+				if stub.calls[0] != wantParams {
+					t.Errorf("creator params = %+v, want %+v", stub.calls[0], wantParams)
+				}
+
+				records := decodeLogRecords(t, &logs)
+				if created := messageRecords(records, "check-in created"); len(created) != 0 {
+					t.Errorf("check-in created log records = %d, want none; logs = %s", len(created), logs.String())
+				}
+				if failed := messageRecords(records, "check-in creation failed"); len(failed) != 0 {
+					t.Errorf("check-in creation failed log records = %d, want none; logs = %s", len(failed), logs.String())
+				}
+
+				assertNoSecretLeaks(t, response.Body.String(),
+					testCheckInTokenMarker, testCheckInPasswordMarker, body)
+				assertNoSecretLeaks(t, logs.String(),
+					testCheckInTokenMarker, testCheckInPasswordMarker, body)
+			})
+		}
+	}
+}
+
 func TestCheckInsRouteAuthAndMethod(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, discardLogger())
+	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
 
 	t.Run("valid body without authorization is unauthorized", func(t *testing.T) {
 		t.Parallel()
@@ -500,6 +632,9 @@ func TestCheckInsRouteAuthAndMethod(t *testing.T) {
 		handler.ServeHTTP(response, newCheckInRequest(`{"status":"wearing_underwear"}`, "application/json", nil))
 
 		assertCheckInJSONError(t, response, http.StatusUnauthorized, "unauthorized")
+		if got := response.Header().Get("Retry-After"); got != "" {
+			t.Errorf("Retry-After = %q, want empty on 401", got)
+		}
 	})
 
 	t.Run("basic authorization precedes content type", func(t *testing.T) {
