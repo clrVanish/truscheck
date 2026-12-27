@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -17,19 +17,22 @@ import (
 	"github.com/google/uuid"
 
 	"truscheck/internal/checkin"
+	"truscheck/internal/config"
 )
 
 type stubCheckInLatest struct {
-	calls  []uuid.UUID
-	latest checkin.CheckIn
-	err    error
+	calls     []uuid.UUID
+	cooldowns []time.Duration
+	latest    checkin.LatestState
+	err       error
 }
 
-func (s *stubCheckInLatest) Latest(_ context.Context, userID uuid.UUID) (checkin.CheckIn, error) {
+func (s *stubCheckInLatest) Latest(_ context.Context, userID uuid.UUID, cooldown time.Duration) (checkin.LatestState, error) {
 	s.calls = append(s.calls, userID)
+	s.cooldowns = append(s.cooldowns, cooldown)
 
 	if s.err != nil {
-		return checkin.CheckIn{}, s.err
+		return checkin.LatestState{}, s.err
 	}
 
 	return s.latest, nil
@@ -60,14 +63,17 @@ func TestCurrentCheckInHandlerFound(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			stub := &stubCheckInLatest{latest: checkin.CheckIn{
-				ID:        testCheckInID,
-				UserID:    testCheckInUserID,
-				Status:    tc.status,
-				CreatedAt: testCheckInCreatedAt,
+			stub := &stubCheckInLatest{latest: checkin.LatestState{
+				CheckIn: checkin.CheckIn{
+					ID:        testCheckInID,
+					UserID:    testCheckInUserID,
+					Status:    tc.status,
+					CreatedAt: testCheckInCreatedAt,
+				},
+				Remaining: 45 * time.Second,
 			}}
 			var logs bytes.Buffer
-			handler := newCurrentCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCurrentCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, currentCheckInPath, &testCheckInUserID))
@@ -84,7 +90,7 @@ func TestCurrentCheckInHandlerFound(t *testing.T) {
 				t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
 			}
 
-			wantKeys := map[string]bool{"id": true, "status": true, "created_at": true}
+			wantKeys := map[string]bool{"id": true, "status": true, "created_at": true, "next_allowed_at": true, "remaining_seconds": true}
 			if len(payload) != len(wantKeys) {
 				t.Fatalf("response keys = %v, want exactly %v", payload, wantKeys)
 			}
@@ -119,11 +125,33 @@ func TestCurrentCheckInHandlerFound(t *testing.T) {
 				t.Errorf("response created_at = %q, want UTC Z suffix", rawCreatedAt)
 			}
 
+			if got, ok := payload["remaining_seconds"].(float64); !ok || got != 45 {
+				t.Errorf("remaining_seconds = %v, want 45", payload["remaining_seconds"])
+			}
+			rawNextAllowedAt, ok := payload["next_allowed_at"].(string)
+			if !ok {
+				t.Fatalf("next_allowed_at = %v, want string", payload["next_allowed_at"])
+			}
+			nextAllowedAt, err := time.Parse(time.RFC3339Nano, rawNextAllowedAt)
+			if err != nil {
+				t.Fatalf("next_allowed_at %q is not RFC3339Nano: %v", rawNextAllowedAt, err)
+			}
+			wantNextAllowedAt := testCheckInCreatedAt.Add(testCheckInCooldown)
+			if !nextAllowedAt.Equal(wantNextAllowedAt) {
+				t.Errorf("next_allowed_at = %v, want %v", nextAllowedAt, wantNextAllowedAt)
+			}
+			if nextAllowedAt.Location() != time.UTC || !strings.HasSuffix(rawNextAllowedAt, "Z") {
+				t.Errorf("next_allowed_at = %q, want UTC Z", rawNextAllowedAt)
+			}
+
 			if len(stub.calls) != 1 {
 				t.Fatalf("Latest calls = %d, want 1", len(stub.calls))
 			}
 			if stub.calls[0] != testCheckInUserID {
 				t.Errorf("Latest user id = %v, want %v", stub.calls[0], testCheckInUserID)
+			}
+			if len(stub.cooldowns) != 1 || stub.cooldowns[0] != testCheckInCooldown {
+				t.Errorf("Latest cooldowns = %v, want [%v]", stub.cooldowns, testCheckInCooldown)
 			}
 
 			if strings.TrimSpace(logs.String()) != "" {
@@ -152,7 +180,7 @@ func TestCurrentCheckInHandlerNotFound(t *testing.T) {
 
 			stub := &stubCheckInLatest{err: tc.err}
 			var logs bytes.Buffer
-			handler := newCurrentCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCurrentCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, currentCheckInPath, &testCheckInUserID))
@@ -169,11 +197,11 @@ func TestCurrentCheckInHandlerNotFound(t *testing.T) {
 				t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
 			}
 
-			wantKeys := map[string]bool{"id": true, "status": true, "created_at": true}
+			wantKeys := map[string]bool{"id": true, "status": true, "created_at": true, "next_allowed_at": true, "remaining_seconds": true}
 			if len(payload) != len(wantKeys) {
 				t.Fatalf("response keys = %v, want exactly %v", payload, wantKeys)
 			}
-			for key := range wantKeys {
+			for _, key := range []string{"id", "status", "created_at", "next_allowed_at"} {
 				value, ok := payload[key]
 				if !ok {
 					t.Errorf("response missing key %q; body = %s", key, response.Body.String())
@@ -184,8 +212,12 @@ func TestCurrentCheckInHandlerNotFound(t *testing.T) {
 				}
 			}
 
-			if got := strings.Count(response.Body.String(), "null"); got != 3 {
-				t.Errorf("response null count = %d, want 3; body = %s", got, response.Body.String())
+			if got, ok := payload["remaining_seconds"].(float64); !ok || got != 0 {
+				t.Errorf("remaining_seconds = %v, want 0", payload["remaining_seconds"])
+			}
+
+			if got := strings.Count(response.Body.String(), "null"); got != 4 {
+				t.Errorf("response null count = %d, want 4; body = %s", got, response.Body.String())
 			}
 			assertNoSecretLeaks(t, response.Body.String(), "items")
 
@@ -221,7 +253,7 @@ func TestCurrentCheckInHandlerRepositoryError(t *testing.T) {
 
 			stub := &stubCheckInLatest{err: tc.err}
 			var logs bytes.Buffer
-			handler := newCurrentCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCurrentCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, currentCheckInPath, &testCheckInUserID))
@@ -257,6 +289,91 @@ func TestCurrentCheckInHandlerRepositoryError(t *testing.T) {
 	}
 }
 
+func TestCurrentCheckInHandlerRemainingCooldown(t *testing.T) {
+	t.Parallel()
+
+	cooldown := time.Hour
+
+	tests := []struct {
+		name               string
+		remaining          time.Duration
+		wantSeconds        int64
+		wantNextAllowedSet bool
+	}{
+		{name: "forty five seconds", remaining: 45 * time.Second, wantSeconds: 45, wantNextAllowedSet: true},
+		{name: "sub-second rounds up to one", remaining: 500 * time.Millisecond, wantSeconds: 1, wantNextAllowedSet: true},
+		{name: "exact one second", remaining: time.Second, wantSeconds: 1, wantNextAllowedSet: true},
+		{name: "ninety seconds", remaining: 90 * time.Second, wantSeconds: 90, wantNextAllowedSet: true},
+		{name: "zero means expired cooldown", remaining: 0, wantSeconds: 0, wantNextAllowedSet: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			stub := &stubCheckInLatest{latest: checkin.LatestState{
+				CheckIn: checkin.CheckIn{
+					ID:        testCheckInID,
+					UserID:    testCheckInUserID,
+					Status:    checkin.StatusNotWearingUnderwear,
+					CreatedAt: testCheckInCreatedAt,
+				},
+				Remaining: tc.remaining,
+			}}
+			handler := newCurrentCheckInHandler(stub, cooldown, discardLogger())
+
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, newReadRequest(http.MethodGet, currentCheckInPath, &testCheckInUserID))
+
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
+			}
+
+			var payload map[string]any
+			if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
+			}
+
+			wantKeys := map[string]bool{"id": true, "status": true, "created_at": true, "next_allowed_at": true, "remaining_seconds": true}
+			if len(payload) != len(wantKeys) {
+				t.Fatalf("response keys = %v, want exactly %v", payload, wantKeys)
+			}
+			if got, ok := payload["remaining_seconds"].(float64); !ok || int64(got) != tc.wantSeconds {
+				t.Errorf("remaining_seconds = %v, want %d", payload["remaining_seconds"], tc.wantSeconds)
+			}
+
+			if tc.wantNextAllowedSet {
+				rawNextAllowedAt, ok := payload["next_allowed_at"].(string)
+				if !ok {
+					t.Fatalf("next_allowed_at = %v, want string", payload["next_allowed_at"])
+				}
+				nextAllowedAt, err := time.Parse(time.RFC3339Nano, rawNextAllowedAt)
+				if err != nil {
+					t.Fatalf("next_allowed_at %q is not RFC3339Nano: %v", rawNextAllowedAt, err)
+				}
+				wantNextAllowedAt := testCheckInCreatedAt.Add(cooldown)
+				if !nextAllowedAt.Equal(wantNextAllowedAt) {
+					t.Errorf("next_allowed_at = %v, want %v", nextAllowedAt, wantNextAllowedAt)
+				}
+				if nextAllowedAt.Location() != time.UTC || !strings.HasSuffix(rawNextAllowedAt, "Z") {
+					t.Errorf("next_allowed_at = %q, want UTC Z", rawNextAllowedAt)
+				}
+			} else {
+				if value, ok := payload["next_allowed_at"]; !ok || value != nil {
+					t.Errorf("next_allowed_at = %v (present %v), want null", value, ok)
+				}
+				if strings.Contains(response.Body.String(), "3600") {
+					t.Errorf("response body leaks the cooldown value: %s", response.Body.String())
+				}
+			}
+
+			if len(stub.cooldowns) != 1 || stub.cooldowns[0] != cooldown {
+				t.Errorf("Latest cooldowns = %v, want [%v]", stub.cooldowns, cooldown)
+			}
+		})
+	}
+}
+
 func TestCurrentCheckInHandlerRequiresUserFromContext(t *testing.T) {
 	t.Parallel()
 
@@ -273,14 +390,14 @@ func TestCurrentCheckInHandlerRequiresUserFromContext(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			stub := &stubCheckInLatest{latest: checkin.CheckIn{
+			stub := &stubCheckInLatest{latest: checkin.LatestState{CheckIn: checkin.CheckIn{
 				ID:        testCheckInID,
 				UserID:    testCheckInUserID,
 				Status:    checkin.StatusWearingUnderwear,
 				CreatedAt: testCheckInCreatedAt,
-			}}
+			}}}
 			var logs bytes.Buffer
-			handler := newCurrentCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCurrentCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, currentCheckInPath, tc.userID))
@@ -316,14 +433,14 @@ func TestCurrentCheckInHandlerRejectsQueryParameters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			stub := &stubCheckInLatest{latest: checkin.CheckIn{
+			stub := &stubCheckInLatest{latest: checkin.LatestState{CheckIn: checkin.CheckIn{
 				ID:        testCheckInID,
 				UserID:    testCheckInUserID,
 				Status:    checkin.StatusWearingUnderwear,
 				CreatedAt: testCheckInCreatedAt,
-			}}
+			}}}
 			var logs bytes.Buffer
-			handler := newCurrentCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCurrentCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 			request := newReadRequest(http.MethodGet, currentCheckInPath, &testCheckInUserID)
 			request.URL.RawQuery = tc.rawQuery
@@ -345,14 +462,14 @@ func TestCurrentCheckInHandlerRejectsQueryParameters(t *testing.T) {
 	t.Run("empty query is accepted", func(t *testing.T) {
 		t.Parallel()
 
-		stub := &stubCheckInLatest{latest: checkin.CheckIn{
+		stub := &stubCheckInLatest{latest: checkin.LatestState{CheckIn: checkin.CheckIn{
 			ID:        testCheckInID,
 			UserID:    testCheckInUserID,
 			Status:    checkin.StatusWearingUnderwear,
 			CreatedAt: testCheckInCreatedAt,
-		}}
+		}}}
 		var logs bytes.Buffer
-		handler := newCurrentCheckInHandler(stub, NewLogger(slog.LevelInfo, &logs))
+		handler := newCurrentCheckInHandler(stub, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, newReadRequest(http.MethodGet, currentCheckInPath+"?", &testCheckInUserID))
@@ -597,7 +714,7 @@ func TestParseHistoryLimit(t *testing.T) {
 func TestCurrentCheckInRoute(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	t.Run("get without authorization is unauthorized", func(t *testing.T) {
 		t.Parallel()
@@ -732,7 +849,7 @@ func TestCheckInHistoryHandlerSuccess(t *testing.T) {
 
 			stub := &stubCheckInLister{page: tc.page}
 			var logs bytes.Buffer
-			handler := newCheckInHistoryHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHistoryHandler(stub, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, meCheckInsPath, &testCheckInUserID))
@@ -880,7 +997,7 @@ func TestCheckInHistoryHandlerQueryForwarding(t *testing.T) {
 
 			stub := &stubCheckInLister{page: checkin.HistoryPage{Items: []checkin.CheckIn{}}}
 			var logs bytes.Buffer
-			handler := newCheckInHistoryHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHistoryHandler(stub, newTestLogger(slog.LevelInfo, &logs))
 
 			target := meCheckInsPath
 			if tc.query != "" {
@@ -946,7 +1063,7 @@ func TestCheckInHistoryHandlerRejectsInvalidQuery(t *testing.T) {
 
 			stub := &stubCheckInLister{page: checkin.HistoryPage{Items: []checkin.CheckIn{}}}
 			var logs bytes.Buffer
-			handler := newCheckInHistoryHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHistoryHandler(stub, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, meCheckInsPath+"?"+tc.query, &testCheckInUserID))
@@ -982,7 +1099,7 @@ func TestCheckInHistoryHandlerRequiresUserFromContext(t *testing.T) {
 
 			stub := &stubCheckInLister{page: checkin.HistoryPage{Items: []checkin.CheckIn{}}}
 			var logs bytes.Buffer
-			handler := newCheckInHistoryHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHistoryHandler(stub, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, meCheckInsPath, tc.userID))
@@ -1016,7 +1133,7 @@ func TestCheckInHistoryHandlerRepositoryError(t *testing.T) {
 
 			stub := &stubCheckInLister{err: tc.err}
 			var logs bytes.Buffer
-			handler := newCheckInHistoryHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHistoryHandler(stub, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, meCheckInsPath, &testCheckInUserID))
@@ -1072,7 +1189,7 @@ func TestCheckInHistoryHandlerRepositoryValidationError(t *testing.T) {
 
 			stub := &stubCheckInLister{err: tc.err}
 			var logs bytes.Buffer
-			handler := newCheckInHistoryHandler(stub, NewLogger(slog.LevelInfo, &logs))
+			handler := newCheckInHistoryHandler(stub, newTestLogger(slog.LevelInfo, &logs))
 
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, newReadRequest(http.MethodGet, meCheckInsPath, &testCheckInUserID))
@@ -1092,7 +1209,7 @@ func TestCheckInHistoryHandlerRepositoryValidationError(t *testing.T) {
 func TestCheckInHistoryRoute(t *testing.T) {
 	t.Parallel()
 
-	handler := newHandler(nil, defaultCheckInCooldown, discardLogger())
+	handler := NewHandler(nil, config.DefaultCheckInCooldown, discardLogger())
 
 	t.Run("get without authorization is unauthorized", func(t *testing.T) {
 		t.Parallel()
