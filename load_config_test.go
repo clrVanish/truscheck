@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+	"time"
 )
 
 func setConfigEnv(t *testing.T, addr, level string) {
@@ -20,6 +21,7 @@ func setConfigEnv(t *testing.T, addr, level string) {
 		envDBName,
 		envDBUser,
 		envDBSSLMode,
+		envCheckInCooldown,
 	} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
@@ -221,6 +223,183 @@ func TestLoadConfigLogLevel(t *testing.T) {
 
 			if *gotConfig.LogLevel != tc.wantLevel {
 				t.Errorf("loadConfig() LogLevel = %s, want %s", *gotConfig.LogLevel, tc.wantLevel)
+			}
+		})
+	}
+}
+
+func TestLoadConfigCheckInCooldown(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		unset   bool
+		want    time.Duration
+		wantErr bool
+	}{
+		{
+			name:  "default cooldown",
+			unset: true,
+			want:  defaultCheckInCooldown,
+		},
+		{
+			name:  "thirty seconds",
+			value: "30s",
+			want:  30 * time.Second,
+		},
+		{
+			name:  "fifteen minutes",
+			value: "15m",
+			want:  15 * time.Minute,
+		},
+		{
+			name:  "one hour",
+			value: "1h",
+			want:  time.Hour,
+		},
+		{
+			name:  "two hours",
+			value: "2h",
+			want:  2 * time.Hour,
+		},
+		{
+			name:  "composite hours and minutes",
+			value: "1h30m",
+			want:  90 * time.Minute,
+		},
+		{
+			name:  "composite hours minutes seconds",
+			value: "1h30m15s",
+			want:  90*time.Minute + 15*time.Second,
+		},
+		{
+			name:    "empty value",
+			value:   "",
+			wantErr: true,
+		},
+		{
+			name:    "zero without unit",
+			value:   "0",
+			wantErr: true,
+		},
+		{
+			name:    "zero seconds",
+			value:   "0s",
+			wantErr: true,
+		},
+		{
+			name:    "negative hours",
+			value:   "-1h",
+			wantErr: true,
+		},
+		{
+			name:    "plus sign",
+			value:   "+1h",
+			wantErr: true,
+		},
+		{
+			name:    "number without unit",
+			value:   "1",
+			wantErr: true,
+		},
+		{
+			name:    "arbitrary string",
+			value:   "abc",
+			wantErr: true,
+		},
+		{
+			name:    "milliseconds",
+			value:   "500ms",
+			wantErr: true,
+		},
+		{
+			name:    "microseconds",
+			value:   "1us",
+			wantErr: true,
+		},
+		{
+			name:    "nanoseconds",
+			value:   "1ns",
+			wantErr: true,
+		},
+		{
+			name:    "days",
+			value:   "1d",
+			wantErr: true,
+		},
+		{
+			name:    "fractional hours",
+			value:   "1.5h",
+			wantErr: true,
+		},
+		{
+			name:    "uppercase hours",
+			value:   "1H",
+			wantErr: true,
+		},
+		{
+			name:    "space between parts",
+			value:   "1h 30m",
+			wantErr: true,
+		},
+		{
+			name:    "leading space",
+			value:   " 1h",
+			wantErr: true,
+		},
+		{
+			name:    "trailing space",
+			value:   "1h ",
+			wantErr: true,
+		},
+		{
+			name:    "trailing unit without number",
+			value:   "1h30",
+			wantErr: true,
+		},
+		{
+			name:    "unit only seconds",
+			value:   "s",
+			wantErr: true,
+		},
+		{
+			name:    "unit only hours",
+			value:   "h",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setConfigEnv(t, defaultHTTPAddr, logLevelInfo)
+
+			if tc.unset {
+				if err := os.Unsetenv(envCheckInCooldown); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				t.Setenv(envCheckInCooldown, tc.value)
+			}
+
+			gotConfig, err := loadConfig()
+
+			if tc.wantErr {
+				if !errors.Is(err, errInvalidCheckInCooldown) {
+					t.Fatalf("loadConfig() error = %v, want %v", err, errInvalidCheckInCooldown)
+				}
+
+				if gotConfig != (config{}) {
+					t.Fatalf("loadConfig() config = %+v, want empty config", gotConfig)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("loadConfig() error = %v, want nil", err)
+			}
+
+			if gotConfig.CheckInCooldown != tc.want {
+				t.Errorf("loadConfig() CheckInCooldown = %s, want %s", gotConfig.CheckInCooldown, tc.want)
 			}
 		})
 	}
