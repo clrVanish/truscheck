@@ -1,4 +1,4 @@
-package main
+package db_test
 
 import (
 	"context"
@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
-)
 
-const usersMigrationPath = "internal/db/migrations"
+	"truscheck/internal/db/dbtest"
+)
 
 type usersColumnExpectation struct {
 	dataType        string
@@ -18,12 +18,12 @@ type usersColumnExpectation struct {
 }
 
 func TestUsersMigrationUpSchemaAndUniqueness(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	results, err := provider.Up(ctx)
 	if err != nil {
@@ -45,7 +45,7 @@ func TestUsersMigrationUpSchemaAndUniqueness(t *testing.T) {
 	assertUsersUniqueIndex(t, ctx, db, "users_username_lower_key", "lower(username)")
 	assertUsersIndexAbsent(t, ctx, db, "users_email_lower_key")
 
-	if err := insertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000001", "alice", "hash-1", "recovery-hash-1"); err != nil {
+	if err := dbtest.InsertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000001", "alice", "hash-1", "recovery-hash-1"); err != nil {
 		t.Fatalf("insert base users row: %v", err)
 	}
 
@@ -57,7 +57,7 @@ func TestUsersMigrationUpSchemaAndUniqueness(t *testing.T) {
 		t.Errorf("inserted users city = %q, want %q", city, "Другой")
 	}
 
-	err = insertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000002", "ALICE", "hash-2", "recovery-hash-2")
+	err = dbtest.InsertUsersRow(ctx, db, "00000000-0000-0000-0000-000000000002", "ALICE", "hash-2", "recovery-hash-2")
 	assertUniqueViolation(t, err, "users_username_lower_key")
 
 	var count int
@@ -70,12 +70,12 @@ func TestUsersMigrationUpSchemaAndUniqueness(t *testing.T) {
 }
 
 func TestUsersMigration00002UpDeletesExistingUsers(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	if _, err := provider.UpTo(ctx, 1); err != nil {
 		t.Fatalf("UpTo(1) error = %v", err)
@@ -109,12 +109,12 @@ func TestUsersMigration00002UpDeletesExistingUsers(t *testing.T) {
 }
 
 func TestUsersMigration00002DownRestoresSchema(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	if _, err := provider.UpTo(ctx, 1); err != nil {
 		t.Fatalf("UpTo(1) error = %v", err)
@@ -136,7 +136,7 @@ func TestUsersMigration00002DownRestoresSchema(t *testing.T) {
 	if got := gooseLatestAppliedVersion(t, db); got != 1 {
 		t.Errorf("latest applied version after Down() = %d, want 1", got)
 	}
-	if !migrationTableExists(t, db, "users") {
+	if !dbtest.TableExists(t, db, "users") {
 		t.Fatal("users table does not exist after 00002 Down()")
 	}
 
@@ -155,24 +155,24 @@ func TestUsersMigration00002DownRestoresSchema(t *testing.T) {
 }
 
 func TestUsersMigrationDown(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db := newMigrationTestDB(t, cfg)
-	provider := newMigrationProvider(t, db, usersMigrationPath)
+	ctx := dbtest.Context(t)
+	db := dbtest.NewDatabase(t, cfg)
+	provider := dbtest.NewProvider(t, db, dbtest.MigrationsDir())
 
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	if !migrationTableExists(t, db, "users") {
+	if !dbtest.TableExists(t, db, "users") {
 		t.Fatal("users table does not exist after Up()")
 	}
 
 	if _, err := provider.DownTo(ctx, 0); err != nil {
 		t.Fatalf("DownTo(0) error = %v", err)
 	}
-	if migrationTableExists(t, db, "users") {
+	if dbtest.TableExists(t, db, "users") {
 		t.Error("users table still exists after DownTo(0)")
 	}
 	if got := gooseLatestAppliedVersion(t, db); got != 0 {
@@ -342,14 +342,6 @@ func assertUsersIndexAbsent(t *testing.T, ctx context.Context, db *sql.DB, index
 	if exists {
 		t.Errorf("index %q exists on users, want absent", indexName)
 	}
-}
-
-func insertUsersRow(ctx context.Context, db *sql.DB, id, username, passwordHash, recoveryCodeHash string) error {
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO users (id, username, password_hash, recovery_code_hash)
-		VALUES ($1::uuid, $2, $3, $4)
-	`, id, username, passwordHash, recoveryCodeHash)
-	return err
 }
 
 func insertLegacyUsersRow(ctx context.Context, db *sql.DB, id, username, email, passwordHash string) error {
