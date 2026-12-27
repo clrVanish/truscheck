@@ -1,11 +1,10 @@
-package main
+package api
 
 import (
 	"context"
 	"errors"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	"truscheck/internal/checkin"
@@ -104,15 +103,7 @@ func (h *checkInHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *checkInHandler) writeCooldownError(w http.ResponseWriter, err *checkin.CooldownError) {
-	seconds := int64(err.RetryAfter / time.Second)
-	if err.RetryAfter%time.Second > 0 {
-		seconds++
-	}
-	if seconds < 1 {
-		seconds = 1
-	}
-
-	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+	setRetryAfterHeader(w, err.RetryAfter)
 	writeError(w, http.StatusTooManyRequests, msgCheckInCooldownActive)
 }
 
