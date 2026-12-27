@@ -1,4 +1,4 @@
-package main
+package db
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"truscheck/internal/config"
 )
 
 func TestNewDBPool(t *testing.T) {
@@ -20,22 +22,22 @@ func TestNewDBPool(t *testing.T) {
 		t.Skip("TEST_DB_* variables are not configured; skipping integration test")
 	}
 
-	cfg := dbConfig{
+	cfg := config.DBConfig{
 		Host:     host,
 		Port:     port,
 		Name:     name,
 		User:     user,
 		Password: password,
-		SSLMode:  defaultDBSSLMode,
+		SSLMode:  config.DefaultDBSSLMode,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// newDBPool already pings the database.
-	pool, err := newDBPool(ctx, cfg)
+	// NewPool already pings the database.
+	pool, err := NewPool(ctx, cfg)
 	if err != nil {
-		t.Fatalf("newDBPool() error = %v", err)
+		t.Fatalf("NewPool() error = %v", err)
 	}
 	defer pool.Close()
 }
@@ -58,26 +60,26 @@ func TestNewDBPoolUnreachableHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := dbConfig{
+	cfg := config.DBConfig{
 		Host:     host,
 		Port:     port,
-		Name:     defaultDBName,
-		User:     defaultDBUser,
+		Name:     config.DefaultDBName,
+		User:     config.DefaultDBUser,
 		Password: secret,
-		SSLMode:  defaultDBSSLMode,
+		SSLMode:  config.DefaultDBSSLMode,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	pool, err := newDBPool(ctx, cfg)
+	pool, err := NewPool(ctx, cfg)
 	if err == nil {
 		pool.Close()
-		t.Fatal("newDBPool() error = nil, want error")
+		t.Fatal("NewPool() error = nil, want error")
 	}
 
 	if pool != nil {
-		t.Error("newDBPool() returned a pool together with an error")
+		t.Error("NewPool() returned a pool together with an error")
 	}
 
 	if !strings.Contains(err.Error(), "ping database") {
@@ -122,13 +124,13 @@ func TestNewDBPoolTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := dbConfig{
+	cfg := config.DBConfig{
 		Host:     host,
 		Port:     port,
-		Name:     defaultDBName,
-		User:     defaultDBUser,
+		Name:     config.DefaultDBName,
+		User:     config.DefaultDBUser,
 		Password: secret,
-		SSLMode:  defaultDBSSLMode,
+		SSLMode:  config.DefaultDBSSLMode,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -136,14 +138,14 @@ func TestNewDBPoolTimeout(t *testing.T) {
 
 	start := time.Now()
 
-	pool, err := newDBPool(ctx, cfg)
+	pool, err := NewPool(ctx, cfg)
 	if err == nil {
 		pool.Close()
-		t.Fatal("newDBPool() error = nil, want timeout error")
+		t.Fatal("NewPool() error = nil, want timeout error")
 	}
 
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("newDBPool() took %v, want it to stop near the context deadline", elapsed)
+		t.Errorf("NewPool() took %v, want it to stop near the context deadline", elapsed)
 	}
 
 	if strings.Contains(err.Error(), secret) {
@@ -152,18 +154,18 @@ func TestNewDBPoolTimeout(t *testing.T) {
 }
 
 func TestNewDBPoolConfig(t *testing.T) {
-	cfg := dbConfig{
-		Host:     defaultDBHost,
-		Port:     defaultDBPort,
-		Name:     defaultDBName,
-		User:     defaultDBUser,
+	cfg := config.DBConfig{
+		Host:     config.DefaultDBHost,
+		Port:     config.DefaultDBPort,
+		Name:     config.DefaultDBName,
+		User:     config.DefaultDBUser,
 		Password: "test",
-		SSLMode:  defaultDBSSLMode,
+		SSLMode:  config.DefaultDBSSLMode,
 	}
 
-	poolConfig, err := newDBPoolConfig(cfg)
+	poolConfig, err := NewPoolConfig(cfg)
 	if err != nil {
-		t.Fatalf("newDBPoolConfig() error = %v", err)
+		t.Fatalf("NewPoolConfig() error = %v", err)
 	}
 
 	if poolConfig.MaxConns != 10 {
@@ -204,17 +206,17 @@ func TestNewDBPoolConfig_InvalidPort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := dbConfig{
-				Host:     defaultDBHost,
+			cfg := config.DBConfig{
+				Host:     config.DefaultDBHost,
 				Port:     tt.port,
-				Name:     defaultDBName,
-				User:     defaultDBUser,
+				Name:     config.DefaultDBName,
+				User:     config.DefaultDBUser,
 				Password: "test",
 			}
 
-			_, err := newDBPoolConfig(cfg)
+			_, err := NewPoolConfig(cfg)
 			if err == nil {
-				t.Fatal("newDBPoolConfig() expected error, got nil")
+				t.Fatal("NewPoolConfig() expected error, got nil")
 			}
 		})
 	}
@@ -229,17 +231,17 @@ func TestNewDBPoolConfigSSLMode(t *testing.T) {
 	}{
 		{
 			name:    "disable",
-			sslMode: dbSSLModeDisable,
+			sslMode: "disable",
 			wantTLS: false,
 		},
 		{
 			name:    "require",
-			sslMode: dbSSLModeRequire,
+			sslMode: "require",
 			wantTLS: true,
 		},
 		{
 			name:       "verify-full",
-			sslMode:    dbSSLModeVerifyFull,
+			sslMode:    "verify-full",
 			wantTLS:    true,
 			wantVerify: true,
 		},
@@ -247,18 +249,18 @@ func TestNewDBPoolConfigSSLMode(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := dbConfig{
-				Host:     defaultDBHost,
-				Port:     defaultDBPort,
-				Name:     defaultDBName,
-				User:     defaultDBUser,
+			cfg := config.DBConfig{
+				Host:     config.DefaultDBHost,
+				Port:     config.DefaultDBPort,
+				Name:     config.DefaultDBName,
+				User:     config.DefaultDBUser,
 				Password: "test",
 				SSLMode:  tc.sslMode,
 			}
 
-			poolConfig, err := newDBPoolConfig(cfg)
+			poolConfig, err := NewPoolConfig(cfg)
 			if err != nil {
-				t.Fatalf("newDBPoolConfig() error = %v", err)
+				t.Fatalf("NewPoolConfig() error = %v", err)
 			}
 
 			gotTLS := poolConfig.ConnConfig.TLSConfig != nil
@@ -272,9 +274,9 @@ func TestNewDBPoolConfigSSLMode(t *testing.T) {
 			}
 
 			if tc.wantVerify {
-				if poolConfig.ConnConfig.TLSConfig.ServerName != defaultDBHost {
+				if poolConfig.ConnConfig.TLSConfig.ServerName != config.DefaultDBHost {
 					t.Errorf("TLSConfig.ServerName = %q, want %q",
-						poolConfig.ConnConfig.TLSConfig.ServerName, defaultDBHost)
+						poolConfig.ConnConfig.TLSConfig.ServerName, config.DefaultDBHost)
 				}
 
 				if poolConfig.ConnConfig.TLSConfig.InsecureSkipVerify {
