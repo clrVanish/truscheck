@@ -30,6 +30,28 @@ const (
 		INSERT INTO check_ins (id, user_id, status, created_at)
 		VALUES ($1, $2, $3, clock_timestamp())
 		RETURNING ` + checkInColumns
+
+	latestCheckInSQL = `
+		SELECT ` + checkInColumns + `
+		FROM check_ins
+		WHERE user_id = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1`
+
+	listCheckInsFirstPageSQL = `
+		SELECT ` + checkInColumns + `
+		FROM check_ins
+		WHERE user_id = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2`
+
+	listCheckInsAfterCursorSQL = `
+		SELECT ` + checkInColumns + `
+		FROM check_ins
+		WHERE user_id = $1
+		  AND (created_at, id) < ($2::timestamptz, $3::uuid)
+		ORDER BY created_at DESC, id DESC
+		LIMIT $4`
 )
 
 type Repository struct {
@@ -82,6 +104,71 @@ func (r *Repository) Create(ctx context.Context, params CreateCheckInParams) (Ch
 	}
 
 	return created, nil
+}
+
+func (r *Repository) Latest(ctx context.Context, userID uuid.UUID) (CheckIn, error) {
+	if err := validateUserID(userID); err != nil {
+		return CheckIn{}, err
+	}
+
+	created, err := scanCheckIn(r.pool.QueryRow(ctx, latestCheckInSQL, pgtype.UUID{Bytes: userID, Valid: true}))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CheckIn{}, fmt.Errorf("latest check-in: %w: %w", ErrNotFound, err)
+	}
+	if err != nil {
+		return CheckIn{}, fmt.Errorf("latest check-in: %w", err)
+	}
+
+	return created, nil
+}
+
+func (r *Repository) ListByUser(ctx context.Context, params ListCheckInsParams) (HistoryPage, error) {
+	if err := validateListCheckInsParams(params); err != nil {
+		return HistoryPage{}, err
+	}
+
+	fetchLimit := params.Limit + 1
+	pgUserID := pgtype.UUID{Bytes: params.UserID, Valid: true}
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if params.Cursor == nil {
+		rows, err = r.pool.Query(ctx, listCheckInsFirstPageSQL, pgUserID, fetchLimit)
+	} else {
+		rows, err = r.pool.Query(ctx, listCheckInsAfterCursorSQL,
+			pgUserID,
+			params.Cursor.CreatedAt.UTC(),
+			pgtype.UUID{Bytes: params.Cursor.ID, Valid: true},
+			fetchLimit,
+		)
+	}
+	if err != nil {
+		return HistoryPage{}, fmt.Errorf("list check-ins: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]CheckIn, 0, params.Limit)
+	for rows.Next() {
+		item, err := scanCheckIn(rows)
+		if err != nil {
+			return HistoryPage{}, fmt.Errorf("scan check-in: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return HistoryPage{}, fmt.Errorf("list check-ins: %w", err)
+	}
+
+	page := HistoryPage{Items: items}
+	if len(items) > params.Limit {
+		last := items[params.Limit-1]
+		page.NextCursor = &HistoryCursor{CreatedAt: last.CreatedAt.UTC(), ID: last.ID}
+		page.Items = items[:params.Limit]
+	}
+
+	return page, nil
 }
 
 func checkInUserLockKeys(userID uuid.UUID) (int32, int32) {
