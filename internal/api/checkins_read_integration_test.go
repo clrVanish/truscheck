@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"bytes"
@@ -17,6 +17,7 @@ import (
 
 	"truscheck/internal/auth"
 	"truscheck/internal/checkin"
+	"truscheck/internal/db/dbtest"
 	"truscheck/internal/session"
 )
 
@@ -43,7 +44,7 @@ func decodeCurrentCheckInResponse(t *testing.T, response *httptest.ResponseRecor
 		t.Fatalf("response body is not valid JSON: %v; body = %s", err, response.Body.String())
 	}
 
-	wantKeys := map[string]bool{"id": true, "status": true, "created_at": true}
+	wantKeys := map[string]bool{"id": true, "status": true, "created_at": true, "next_allowed_at": true, "remaining_seconds": true}
 	if len(payload) != len(wantKeys) {
 		t.Fatalf("response keys = %v, want exactly %v", payload, wantKeys)
 	}
@@ -134,14 +135,14 @@ func decodeCheckInHistoryResponse(t *testing.T, response *httptest.ResponseRecor
 }
 
 func TestCheckInsReadIntegrationEmptyState(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const (
 		username    = "read_empty_user"
@@ -155,11 +156,14 @@ func TestCheckInsReadIntegrationEmptyState(t *testing.T) {
 	currentResponse := httptest.NewRecorder()
 	handler.ServeHTTP(currentResponse, newCheckInReadIntegrationRequest(http.MethodGet, currentCheckInPath, token))
 	currentPayload := decodeCurrentCheckInResponse(t, currentResponse)
-	for _, key := range []string{"id", "status", "created_at"} {
+	for _, key := range []string{"id", "status", "created_at", "next_allowed_at"} {
 		value, ok := currentPayload[key]
 		if !ok || value != nil {
 			t.Errorf("current %s = %v (present %v), want null", key, value, ok)
 		}
+	}
+	if got, ok := currentPayload["remaining_seconds"].(float64); !ok || got != 0 {
+		t.Errorf("current remaining_seconds = %v, want 0", currentPayload["remaining_seconds"])
 	}
 
 	historyResponse := httptest.NewRecorder()
@@ -176,7 +180,7 @@ func TestCheckInsReadIntegrationEmptyState(t *testing.T) {
 		t.Errorf("history body = %s, want items rendered as []", historyBody)
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 0 {
 		t.Errorf("check_ins row count = %d, want 0", got)
 	}
 
@@ -194,14 +198,14 @@ func TestCheckInsReadIntegrationEmptyState(t *testing.T) {
 }
 
 func TestCheckInsReadIntegrationCurrentReturnsLatest(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const rawPassword = "  ReadLatestP4ss  "
 	userID := registerLoginTestUser(t, handler, "read_latest_user", rawPassword)
@@ -211,7 +215,7 @@ func TestCheckInsReadIntegrationCurrentReturnsLatest(t *testing.T) {
 	handler.ServeHTTP(firstResponse, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
 	decodeCheckInCreatedResponse(t, firstResponse)
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before second create: %v", err)
 	}
 
@@ -271,7 +275,7 @@ func TestCheckInsReadIntegrationCurrentReturnsLatest(t *testing.T) {
 	}
 
 	rowsBefore := snapshotRows()
-	countBefore := countCheckInsRows(t, ctx, db)
+	countBefore := dbtest.CountCheckInsRows(t, ctx, db)
 	logLenBefore := logs.Len()
 
 	currentResponse := httptest.NewRecorder()
@@ -313,7 +317,7 @@ func TestCheckInsReadIntegrationCurrentReturnsLatest(t *testing.T) {
 	}
 
 	assertSnapshotUnchanged(rowsBefore, "after reads")
-	if got := countCheckInsRows(t, ctx, db); got != countBefore {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != countBefore {
 		t.Errorf("check_ins row count after reads = %d, want %d", got, countBefore)
 	}
 
@@ -335,14 +339,114 @@ func TestCheckInsReadIntegrationCurrentReturnsLatest(t *testing.T) {
 	assertNoSecretLeaks(t, logs.String(), token, auth.HashToken(token), rawPassword)
 }
 
-func TestCheckInsReadIntegrationHistoryOrderAndPagination(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+func TestCheckInsReadIntegrationCurrentRemainingCooldown(t *testing.T) {
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, testCheckInCooldown, discardLogger())
+	var logs bytes.Buffer
+	handler := NewHandler(pool, time.Hour, newTestLogger(slog.LevelInfo, &logs))
+
+	const rawPassword = "  ReadCooldownP4ss  "
+	userID := registerLoginTestUser(t, handler, "read_cooldown_user", rawPassword)
+	token := loginIntegrationToken(t, handler, "read_cooldown_user", rawPassword)
+
+	createResponse := httptest.NewRecorder()
+	handler.ServeHTTP(createResponse, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
+	created := decodeCheckInCreatedResponse(t, createResponse)
+
+	currentResponse := httptest.NewRecorder()
+	handler.ServeHTTP(currentResponse, newCheckInReadIntegrationRequest(http.MethodGet, currentCheckInPath, token))
+	currentPayload := decodeCurrentCheckInResponse(t, currentResponse)
+
+	if currentPayload["id"] != created.id.String() {
+		t.Errorf("current id = %v, want %q", currentPayload["id"], created.id.String())
+	}
+
+	rawNextAllowedAt, ok := currentPayload["next_allowed_at"].(string)
+	if !ok {
+		t.Fatalf("next_allowed_at = %v, want string", currentPayload["next_allowed_at"])
+	}
+	nextAllowedAt, err := time.Parse(time.RFC3339Nano, rawNextAllowedAt)
+	if err != nil {
+		t.Fatalf("next_allowed_at %q is not RFC3339Nano: %v", rawNextAllowedAt, err)
+	}
+	wantNextAllowedAt := created.createdAt.Add(time.Hour)
+	if !nextAllowedAt.Equal(wantNextAllowedAt) {
+		t.Errorf("next_allowed_at = %v, want %v", nextAllowedAt, wantNextAllowedAt)
+	}
+	if nextAllowedAt.Location() != time.UTC || !strings.HasSuffix(rawNextAllowedAt, "Z") {
+		t.Errorf("next_allowed_at = %q, want UTC Z", rawNextAllowedAt)
+	}
+
+	rawRemaining, ok := currentPayload["remaining_seconds"].(float64)
+	if !ok {
+		t.Fatalf("remaining_seconds = %v, want number", currentPayload["remaining_seconds"])
+	}
+	remaining := int64(rawRemaining)
+	maxRemaining := int64(time.Hour / time.Second)
+	if remaining < 1 || remaining > maxRemaining {
+		t.Errorf("remaining_seconds = %d, want between 1 and %d", remaining, maxRemaining)
+	}
+
+	repeatResponse := httptest.NewRecorder()
+	handler.ServeHTTP(repeatResponse, newCheckInIntegrationRequest(token, `{"status":"not_wearing_underwear"}`))
+	if repeatResponse.Code != http.StatusTooManyRequests {
+		t.Fatalf("repeat create status = %d, want %d; body = %s", repeatResponse.Code, http.StatusTooManyRequests, repeatResponse.Body.String())
+	}
+	retryAfter := int64(parseRetryAfterSeconds(t, repeatResponse))
+	diff := remaining - retryAfter
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 1 {
+		t.Errorf("remaining_seconds (%d) and Retry-After (%d) differ by more than one second", remaining, retryAfter)
+	}
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 1 {
+		t.Errorf("check_ins row count after rejected repeat = %d, want 1", got)
+	}
+
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+		t.Fatalf("age check-ins: %v", err)
+	}
+
+	expiredResponse := httptest.NewRecorder()
+	handler.ServeHTTP(expiredResponse, newCheckInReadIntegrationRequest(http.MethodGet, currentCheckInPath, token))
+	expiredPayload := decodeCurrentCheckInResponse(t, expiredResponse)
+
+	if expiredPayload["id"] != created.id.String() {
+		t.Errorf("expired current id = %v, want %q", expiredPayload["id"], created.id.String())
+	}
+	if value, ok := expiredPayload["next_allowed_at"]; !ok || value != nil {
+		t.Errorf("expired next_allowed_at = %v (present %v), want null", value, ok)
+	}
+	if got, ok := expiredPayload["remaining_seconds"].(float64); !ok || got != 0 {
+		t.Errorf("expired remaining_seconds = %v, want 0", expiredPayload["remaining_seconds"])
+	}
+
+	nextCreateResponse := httptest.NewRecorder()
+	handler.ServeHTTP(nextCreateResponse, newCheckInIntegrationRequest(token, `{"status":"not_wearing_underwear"}`))
+	if nextCreateResponse.Code != http.StatusCreated {
+		t.Fatalf("create after cooldown status = %d, want %d; body = %s", nextCreateResponse.Code, http.StatusCreated, nextCreateResponse.Body.String())
+	}
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 2 {
+		t.Errorf("check_ins row count after cooldown = %d, want 2", got)
+	}
+
+	assertNoSecretLeaks(t, currentResponse.Body.String(), token, auth.HashToken(token), rawPassword, "user_id")
+	assertNoSecretLeaks(t, expiredResponse.Body.String(), token, auth.HashToken(token), rawPassword, "user_id")
+}
+
+func TestCheckInsReadIntegrationHistoryOrderAndPagination(t *testing.T) {
+	cfg := dbtest.RequireConfig(t)
+	t.Parallel()
+
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
+
+	handler := NewHandler(pool, testCheckInCooldown, discardLogger())
 
 	const rawPassword = "  ReadHistP4ss  "
 	userID := registerLoginTestUser(t, handler, "read_history_user", rawPassword)
@@ -352,7 +456,7 @@ func TestCheckInsReadIntegrationHistoryOrderAndPagination(t *testing.T) {
 	handler.ServeHTTP(firstResponse, newCheckInIntegrationRequest(token, `{"status":"wearing_underwear"}`))
 	first := decodeCheckInCreatedResponse(t, firstResponse)
 
-	if err := setUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userID, 2*time.Hour); err != nil {
 		t.Fatalf("age check-ins before second create: %v", err)
 	}
 
@@ -379,7 +483,7 @@ func TestCheckInsReadIntegrationHistoryOrderAndPagination(t *testing.T) {
 		{id: tieHighID, status: checkin.StatusWearingUnderwear, createdAt: base},
 	}
 	for _, row := range manualRows {
-		if err := insertCheckInRowAt(ctx, db, row.id, userID, row.status, row.createdAt); err != nil {
+		if err := dbtest.InsertCheckInRowAt(ctx, db, row.id, userID, row.status, row.createdAt); err != nil {
 			t.Fatalf("insert manual check-in %s: %v", row.id, err)
 		}
 	}
@@ -486,13 +590,13 @@ func TestCheckInsReadIntegrationHistoryOrderAndPagination(t *testing.T) {
 }
 
 func TestCheckInsReadIntegrationUserIsolation(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
-	handler := newHandler(pool, testCheckInCooldown, discardLogger())
+	handler := NewHandler(pool, testCheckInCooldown, discardLogger())
 
 	const (
 		usernameA    = "read_iso_user_a"
@@ -510,7 +614,7 @@ func TestCheckInsReadIntegrationUserIsolation(t *testing.T) {
 	handler.ServeHTTP(responseA, newCheckInIntegrationRequest(tokenA, `{"status":"wearing_underwear"}`))
 	checkInA := decodeCheckInCreatedResponse(t, responseA)
 
-	if err := setUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
+	if err := dbtest.SetUserCheckInsAge(ctx, db, userAID, 2*time.Hour); err != nil {
 		t.Fatalf("age user A check-ins: %v", err)
 	}
 
@@ -576,14 +680,14 @@ func TestCheckInsReadIntegrationUserIsolation(t *testing.T) {
 }
 
 func TestCheckInsReadIntegrationRequiresAuth(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const rawPassword = "  ReadAuthP4ss  "
 	userID := registerLoginTestUser(t, handler, "read_auth_user", rawPassword)
@@ -597,7 +701,7 @@ func TestCheckInsReadIntegrationRequiresAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateToken() error = %v", err)
 	}
-	if err := insertSessionRow(ctx, db, userID.String(), auth.HashToken(expiredToken), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
+	if err := dbtest.InsertSessionRow(ctx, db, userID.String(), auth.HashToken(expiredToken), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatalf("insert expired session: %v", err)
 	}
 
@@ -652,7 +756,7 @@ func TestCheckInsReadIntegrationRequiresAuth(t *testing.T) {
 		}
 	}
 
-	if got := countCheckInsRows(t, ctx, db); got != 0 {
+	if got := dbtest.CountCheckInsRows(t, ctx, db); got != 0 {
 		t.Errorf("check_ins row count after unauthorized requests = %d, want 0", got)
 	}
 
@@ -668,14 +772,14 @@ func TestCheckInsReadIntegrationRequiresAuth(t *testing.T) {
 }
 
 func TestCheckInsReadIntegrationInvalidPagination(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	var logs bytes.Buffer
-	handler := newHandler(pool, testCheckInCooldown, NewLogger(slog.LevelInfo, &logs))
+	handler := NewHandler(pool, testCheckInCooldown, newTestLogger(slog.LevelInfo, &logs))
 
 	const rawPassword = "  ReadPageP4ss  "
 	registerLoginTestUser(t, handler, "read_page_user", rawPassword)
@@ -704,7 +808,7 @@ func TestCheckInsReadIntegrationInvalidPagination(t *testing.T) {
 			handler.ServeHTTP(response, newCheckInReadIntegrationRequest(http.MethodGet, meCheckInsPath+"?"+tc.query, token))
 
 			assertCheckInJSONError(t, response, http.StatusBadRequest, "invalid request")
-			if got := countCheckInsRows(t, ctx, db); got != 0 {
+			if got := dbtest.CountCheckInsRows(t, ctx, db); got != 0 {
 				t.Errorf("check_ins row count = %d, want 0", got)
 			}
 			if logs.Len() != logLenBefore {
@@ -722,16 +826,16 @@ func TestCheckInsReadIntegrationInvalidPagination(t *testing.T) {
 }
 
 func TestCheckInsReadIntegrationDatabaseFailure(t *testing.T) {
-	cfg := requireMigrationTestConfig(t)
+	cfg := dbtest.RequireConfig(t)
 	t.Parallel()
 
-	ctx := migrationTestContext(t)
-	db, pool := newRepositoryTestEnv(t, ctx, cfg)
+	ctx := dbtest.Context(t)
+	db, pool := dbtest.NewRepositoryEnv(t, ctx, cfg)
 
 	const rawPassword = "  ReadFailP4ss  "
 
 	setupLogs := discardLogger()
-	setupHandler := newHandler(pool, testCheckInCooldown, setupLogs)
+	setupHandler := NewHandler(pool, testCheckInCooldown, setupLogs)
 	registerLoginTestUser(t, setupHandler, "read_fail_user", rawPassword)
 	token := loginIntegrationToken(t, setupHandler, "read_fail_user", rawPassword)
 
@@ -739,7 +843,7 @@ func TestCheckInsReadIntegrationDatabaseFailure(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "SELECT current_database()").Scan(&dbName); err != nil {
 		t.Fatalf("query current database: %v", err)
 	}
-	closedPool, err := pgxpool.New(ctx, migrationTestDSN(cfg, dbName))
+	closedPool, err := pgxpool.New(ctx, dbtest.DSN(cfg, dbName))
 	if err != nil {
 		t.Fatalf("open second pgxpool: %v", err)
 	}
@@ -749,7 +853,7 @@ func TestCheckInsReadIntegrationDatabaseFailure(t *testing.T) {
 	}
 	closedPool.Close()
 
-	countBefore := countCheckInsRows(t, ctx, db)
+	countBefore := dbtest.CountCheckInsRows(t, ctx, db)
 
 	tests := []struct {
 		name       string
@@ -762,7 +866,7 @@ func TestCheckInsReadIntegrationDatabaseFailure(t *testing.T) {
 			target:     currentCheckInPath,
 			logMessage: "check-in current state failed",
 			newNext: func(logger *slog.Logger) http.Handler {
-				return newCurrentCheckInHandler(checkin.NewRepository(closedPool), logger)
+				return newCurrentCheckInHandler(checkin.NewRepository(closedPool), testCheckInCooldown, logger)
 			},
 		},
 		{
@@ -778,7 +882,7 @@ func TestCheckInsReadIntegrationDatabaseFailure(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			logger := NewLogger(slog.LevelInfo, &logs)
+			logger := newTestLogger(slog.LevelInfo, &logs)
 
 			protected := requireAuth(session.NewRepository(pool), time.Now, logger, tc.newNext(logger))
 
@@ -789,7 +893,7 @@ func TestCheckInsReadIntegrationDatabaseFailure(t *testing.T) {
 			assertNoSecretLeaks(t, response.Body.String(),
 				"closed pool", cfg.Host, dbName, token, auth.HashToken(token), rawPassword, "wearing_underwear", "user_id")
 
-			if got := countCheckInsRows(t, ctx, db); got != countBefore {
+			if got := dbtest.CountCheckInsRows(t, ctx, db); got != countBefore {
 				t.Errorf("check_ins row count = %d, want %d", got, countBefore)
 			}
 
