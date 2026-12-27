@@ -240,6 +240,155 @@ func TestValidateCreateParams(t *testing.T) {
 	}
 }
 
+func TestValidateHistoryCursor(t *testing.T) {
+	t.Parallel()
+
+	validID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	validTime := time.Date(2026, 12, 27, 10, 11, 12, 123456000, time.UTC)
+
+	tests := []struct {
+		name    string
+		cursor  *HistoryCursor
+		wantErr error
+	}{
+		{
+			name:   "nil cursor",
+			cursor: nil,
+		},
+		{
+			name:   "valid cursor",
+			cursor: &HistoryCursor{CreatedAt: validTime, ID: validID},
+		},
+		{
+			name:    "zero created at",
+			cursor:  &HistoryCursor{ID: validID},
+			wantErr: ErrInvalidCursor,
+		},
+		{
+			name:    "nil id",
+			cursor:  &HistoryCursor{CreatedAt: validTime},
+			wantErr: ErrInvalidCursor,
+		},
+		{
+			name:    "zero time and nil id",
+			cursor:  &HistoryCursor{},
+			wantErr: ErrInvalidCursor,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := validateHistoryCursor(tc.cursor)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("validateHistoryCursor() error = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("validateHistoryCursor() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateListCheckInsParams(t *testing.T) {
+	t.Parallel()
+
+	validUserID := uuid.MustParse("6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60")
+	validTime := time.Date(2026, 12, 27, 10, 11, 12, 123456000, time.UTC)
+	validCursor := &HistoryCursor{
+		CreatedAt: validTime,
+		ID:        uuid.MustParse("00000000-0000-4000-8000-000000000001"),
+	}
+	zeroTimeCursor := &HistoryCursor{
+		ID: uuid.MustParse("00000000-0000-4000-8000-000000000001"),
+	}
+	nilIDCursor := &HistoryCursor{CreatedAt: validTime}
+
+	tests := []struct {
+		name    string
+		params  ListCheckInsParams
+		wantErr error
+	}{
+		{
+			name:   "valid without cursor",
+			params: ListCheckInsParams{UserID: validUserID, Limit: DefaultHistoryLimit},
+		},
+		{
+			name:   "valid with cursor",
+			params: ListCheckInsParams{UserID: validUserID, Limit: DefaultHistoryLimit, Cursor: validCursor},
+		},
+		{
+			name:   "minimum limit",
+			params: ListCheckInsParams{UserID: validUserID, Limit: 1},
+		},
+		{
+			name:   "maximum limit",
+			params: ListCheckInsParams{UserID: validUserID, Limit: MaxHistoryLimit},
+		},
+		{
+			name:    "nil user id",
+			params:  ListCheckInsParams{Limit: DefaultHistoryLimit},
+			wantErr: ErrInvalidUserID,
+		},
+		{
+			name:    "zero limit",
+			params:  ListCheckInsParams{UserID: validUserID, Limit: 0},
+			wantErr: ErrInvalidLimit,
+		},
+		{
+			name:    "negative limit",
+			params:  ListCheckInsParams{UserID: validUserID, Limit: -1},
+			wantErr: ErrInvalidLimit,
+		},
+		{
+			name:    "limit above maximum",
+			params:  ListCheckInsParams{UserID: validUserID, Limit: MaxHistoryLimit + 1},
+			wantErr: ErrInvalidLimit,
+		},
+		{
+			name:    "cursor with zero created at",
+			params:  ListCheckInsParams{UserID: validUserID, Limit: DefaultHistoryLimit, Cursor: zeroTimeCursor},
+			wantErr: ErrInvalidCursor,
+		},
+		{
+			name:    "cursor with nil id",
+			params:  ListCheckInsParams{UserID: validUserID, Limit: DefaultHistoryLimit, Cursor: nilIDCursor},
+			wantErr: ErrInvalidCursor,
+		},
+		{
+			name:    "nil user id with invalid limit and cursor validates user id first",
+			params:  ListCheckInsParams{Limit: 0, Cursor: zeroTimeCursor},
+			wantErr: ErrInvalidUserID,
+		},
+		{
+			name:    "invalid limit with invalid cursor validates limit first",
+			params:  ListCheckInsParams{UserID: validUserID, Limit: 0, Cursor: zeroTimeCursor},
+			wantErr: ErrInvalidLimit,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := validateListCheckInsParams(tc.params)
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Fatalf("validateListCheckInsParams() error = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("validateListCheckInsParams() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestCooldownError(t *testing.T) {
 	t.Parallel()
 
