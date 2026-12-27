@@ -56,6 +56,18 @@ func (r *Repository) GetByTokenHash(ctx context.Context, tokenHash string) (Sess
 	return found, nil
 }
 
+func (r *Repository) DeleteByTokenHash(ctx context.Context, tokenHash string) error {
+	if err := validateTokenHash(tokenHash); err != nil {
+		return err
+	}
+
+	if _, err := r.pool.Exec(ctx, "DELETE FROM sessions WHERE token_hash = $1", tokenHash); err != nil {
+		return fmt.Errorf("delete session by token hash: %w", err)
+	}
+
+	return nil
+}
+
 func scanSession(row pgx.Row) (Session, error) {
 	var (
 		s    Session
