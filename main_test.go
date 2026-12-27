@@ -76,6 +76,7 @@ func TestRunDoesNotStartServerWithInvalidConfig(t *testing.T) {
 		name     string
 		addr     string
 		logLevel string
+		cooldown string
 		wantErr  error
 	}{
 		{
@@ -90,11 +91,22 @@ func TestRunDoesNotStartServerWithInvalidConfig(t *testing.T) {
 			logLevel: "INVALID",
 			wantErr:  errInvalidLogLevel,
 		},
+		{
+			name:     "invalid check-in cooldown",
+			addr:     ":5000",
+			logLevel: logLevelInfo,
+			cooldown: "abc",
+			wantErr:  errInvalidCheckInCooldown,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			setConfigEnv(t, tc.addr, tc.logLevel)
+
+			if tc.cooldown != "" {
+				t.Setenv(envCheckInCooldown, tc.cooldown)
+			}
 
 			var output bytes.Buffer
 			listenCalled := false
