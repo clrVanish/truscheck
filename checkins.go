@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"truscheck/internal/checkin"
 )
 
-const checkInsPath = "/api/v1/check-ins"
+const (
+	checkInsPath             = "/api/v1/check-ins"
+	msgCheckInCooldownActive = "check-in cooldown active"
+)
 
 type checkInRequest struct {
 	Status string `json:"status"`
@@ -27,12 +32,14 @@ type checkInCreator interface {
 
 type checkInHandler struct {
 	checkIns checkInCreator
+	cooldown time.Duration
 	logger   *slog.Logger
 }
 
-func newCheckInHandler(checkIns checkInCreator, logger *slog.Logger) http.Handler {
+func newCheckInHandler(checkIns checkInCreator, cooldown time.Duration, logger *slog.Logger) http.Handler {
 	return &checkInHandler{
 		checkIns: checkIns,
+		cooldown: cooldown,
 		logger:   logger,
 	}
 }
@@ -67,10 +74,17 @@ func (h *checkInHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	created, err := h.checkIns.Create(ctx, checkin.CreateCheckInParams{
-		UserID: userID,
-		Status: status,
+		UserID:   userID,
+		Status:   status,
+		Cooldown: h.cooldown,
 	})
 	if err != nil {
+		var cooldownErr *checkin.CooldownError
+		if errors.As(err, &cooldownErr) {
+			h.writeCooldownError(w, cooldownErr)
+			return
+		}
+
 		h.writeServerError(w, err)
 		return
 	}
@@ -87,6 +101,19 @@ func (h *checkInHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Status:    string(created.Status),
 		CreatedAt: created.CreatedAt.UTC(),
 	})
+}
+
+func (h *checkInHandler) writeCooldownError(w http.ResponseWriter, err *checkin.CooldownError) {
+	seconds := int64(err.RetryAfter / time.Second)
+	if err.RetryAfter%time.Second > 0 {
+		seconds++
+	}
+	if seconds < 1 {
+		seconds = 1
+	}
+
+	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+	writeError(w, http.StatusTooManyRequests, msgCheckInCooldownActive)
 }
 
 func (h *checkInHandler) writeServerError(w http.ResponseWriter, err error) {
