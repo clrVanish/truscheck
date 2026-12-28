@@ -207,6 +207,15 @@ func InsertUsersRow(ctx context.Context, db *sql.DB, id, username, passwordHash,
 	return err
 }
 
+// InsertUsersRowWithCity inserts a users row with the given city.
+func InsertUsersRowWithCity(ctx context.Context, db *sql.DB, id, username, city, passwordHash, recoveryCodeHash string) error {
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO users (id, username, city, password_hash, recovery_code_hash)
+		VALUES ($1::uuid, $2, $3, $4, $5)
+	`, id, username, city, passwordHash, recoveryCodeHash)
+	return err
+}
+
 // InsertSessionRow inserts a sessions row with the given values.
 func InsertSessionRow(ctx context.Context, db *sql.DB, userID, tokenHash, expiresAt string) error {
 	_, err := db.ExecContext(ctx, `
