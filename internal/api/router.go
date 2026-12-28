@@ -26,6 +26,7 @@ func NewHandler(pool *pgxpool.Pool, cooldown time.Duration, logger *slog.Logger)
 	mux.Handle("POST "+logoutPath, requireAuth(session.NewRepository(pool), time.Now, logger, newLogoutHandler(session.NewRepository(pool), logger)))
 	mux.Handle("POST "+checkInsPath, requireAuth(session.NewRepository(pool), time.Now, logger, newCheckInHandler(checkin.NewRepository(pool), cooldown, logger)))
 	mux.Handle("GET "+currentCheckInPath, requireAuth(session.NewRepository(pool), time.Now, logger, newCurrentCheckInHandler(checkin.NewRepository(pool), cooldown, logger)))
+	mux.Handle("GET "+mePath, requireAuth(session.NewRepository(pool), time.Now, logger, newCurrentUserHandler(user.NewRepository(pool), logger)))
 	mux.Handle("GET "+meCheckInsPath, requireAuth(session.NewRepository(pool), time.Now, logger, newCheckInHistoryHandler(checkin.NewRepository(pool), logger)))
 
 	return mux
