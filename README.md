@@ -155,7 +155,7 @@ Unsupported HTTP methods return `405 Method Not Allowed`.
 
 ## API
 
-The HTTP contract is also described in [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.0.3, version 0.2.0); the sections below document the same behaviour in prose.
+The HTTP contract is also described in [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.0.3, version 0.3.0); the sections below document the same behaviour in prose.
 
 `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are rate limited per client IP: each endpoint accepts at most 10 requests per minute from one IP. Further requests are rejected before body validation and password hashing with `429 Too Many Requests`, `Content-Type: application/json`, `Retry-After` (integer seconds, at least 1) and body `{"error":"too many requests"}`. Rate-limited requests are not logged. Other endpoints are not rate limited.
 
@@ -289,7 +289,7 @@ Authentication middleware (`requireAuth`):
 - returns `500 Internal Server Error` with `{"error":"internal server error"}` on database or internal failure (cause logged server-side only);
 - on success stores the authenticated user ID in the request context for the protected handler; handlers must read the user ID only from that context, never from the request body, query, path or other headers.
 
-`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. The protected endpoints are `POST /api/v1/auth/logout` (see [Logout](#logout)), `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)): each is wrapped by `requireAuth` and reads the authenticated user ID and token hash only from the request context. `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405 Method Not Allowed` with `Allow: POST` for `GET`.
+`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. The protected endpoints are `POST /api/v1/auth/logout` (see [Logout](#logout)), `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)), `GET /api/v1/me` (see [Current user profile](#current-user-profile)) and `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)): each is wrapped by `requireAuth` and reads the authenticated user ID and token hash only from the request context. `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405 Method Not Allowed` with `Allow: POST` for `GET`.
 
 MVP limitations: there is no refresh token, session rotation or automatic cleanup of expired sessions. The token of the current request can be revoked early with `POST /api/v1/auth/logout`; other sessions of the same user stay valid until their `expires_at` (24 hours after login). Expired and revoked tokens are rejected on authentication.
 
@@ -315,6 +315,43 @@ Error responses:
 The `500` body contains no database or internal error details; the cause is logged server-side only.
 
 Logging: a successful logout logs `user logged out` with `user_id`. Server-side failures log `user logout failed` with the error cause. Access tokens, token hashes, passwords and request bodies are never logged; `401` responses are not logged with request values.
+
+### Current user profile
+
+```http
+GET /api/v1/me
+Authorization: Bearer <access_token>
+```
+
+Returns the profile of the authenticated user. The endpoint is read-only.
+
+Rules:
+
+- `Authorization: Bearer <access_token>` is required; missing, malformed, unknown, expired or revoked tokens return `401 Unauthorized` with `{"error":"unauthorized"}` from the authentication middleware (see [Bearer token authentication](#bearer-token-authentication)).
+- No query parameters are accepted: any query parameter (for example `?user_id=<uuid>`) or a malformed query string returns `400 Bad Request` with `{"error":"invalid request"}`.
+- The owner is taken only from the bearer token via `requireAuth` and the request context; `user_id` is never accepted from the query, headers or body.
+- `id` is the user UUID from the authentication context; `username`, `city` and `created_at` come from the `users` table.
+- `created_at` is returned in UTC as RFC3339Nano with a `Z` suffix.
+- `password_hash`, `recovery_code_hash` and any other secrets are never returned.
+
+Successful response (`200 OK`, `Content-Type: application/json`) with exactly the four fields:
+
+```json
+{"id":"6f1c1a4e-2f0e-4a7e-9c3a-1b2c3d4e5f60","username":"alice_01","city":"Другой","created_at":"2026-12-26T15:04:05.123456789Z"}
+```
+
+Error responses:
+
+| Case | Status | Body |
+|---|---|---|
+| Any query parameter or malformed query string | `400 Bad Request` | `{"error":"invalid request"}` |
+| Missing, malformed, unknown, expired or revoked bearer token | `401 Unauthorized` | `{"error":"unauthorized"}` |
+| Method other than `GET` | `405 Method Not Allowed` (with `Allow: GET, HEAD`) | ServeMux plain text |
+| Any internal or database failure | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+Logging: successful reads are not logged. A server-side failure logs `current user failed` with the error cause; access tokens, token hashes, passwords, password/recovery hashes, user IDs, query strings and profile values are never logged.
 
 ### Create check-in
 
@@ -384,7 +421,7 @@ Check-in errors are static JSON `{"error":"..."}` with `Content-Type: applicatio
 
 The `500` body contains no database or internal error details; the cause is logged server-side only.
 
-`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in paths remain the standard `ServeMux` plain-text responses, not JSON: `GET /api/v1/check-ins` answers `405` with `Allow: POST` (the path is for check-in creation only; history lives at `/api/v1/me/check-ins`), and `PUT`, `POST` or `DELETE` on `/api/v1/check-ins/current` or `/api/v1/me/check-ins` answer `405` with `Allow: GET, HEAD`.
+`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in paths remain the standard `ServeMux` plain-text responses, not JSON: `GET /api/v1/check-ins` answers `405` with `Allow: POST` (the path is for check-in creation only; history lives at `/api/v1/me/check-ins`), and `PUT`, `POST` or `DELETE` on `/api/v1/check-ins/current`, `/api/v1/me` or `/api/v1/me/check-ins` answer `405` with `Allow: GET, HEAD`.
 
 Logging: a successful check-in logs `check-in created` with `check_in_id`, `user_id`, `status` and `created_at` (UTC). Server-side failures log `check-in creation failed` with the error cause. Access tokens, token hashes, passwords, request bodies and cooldown values are never logged; `400`, `401`, `413` and `415` responses are not logged with request values. A `429` cooldown rejection is not logged as `check-in created` and not logged as a server failure.
 
@@ -570,7 +607,7 @@ Package `internal/checkin` provides `Create`, `Latest` and `ListByUser` for the 
 - `ListByUser` accepts `Limit` in `1..MaxHistoryLimit` (`DefaultHistoryLimit` = 20, `MaxHistoryLimit` = 100) and a cursor with a non-zero `CreatedAt` and a non-nil `ID`; invalid input returns `ErrInvalidUserID`, `ErrInvalidLimit` or `ErrInvalidCursor` without querying the database.
 - `Latest` and `ListByUser` are read-only parameterized `SELECT`s (no transaction, lock or write); `created_at` is returned in UTC.
 
-User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), logout as `POST /api/v1/auth/logout` (see [Logout](#logout)), check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), current check-in state as `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and check-in history as `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)). Password reset and other endpoints are not implemented yet.
+User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), logout as `POST /api/v1/auth/logout` (see [Logout](#logout)), the current user profile as `GET /api/v1/me` (see [Current user profile](#current-user-profile)), check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), current check-in state as `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and check-in history as `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)). Password reset and other endpoints are not implemented yet.
 
 ## Project layout
 
@@ -651,13 +688,13 @@ go test -v ./internal/db
 go test -v ./internal/api
 ```
 
-`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger. `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout and check-in endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set.
+`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger. `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout, profile and check-in endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set.
 
 Database-backed tests (skipped without `TEST_DB_*`):
 
 ```powershell
-# PostgreSQL integration tests of the HTTP endpoints (registration, login, logout, middleware, check-ins, cooldown, reads)
-go test -run 'TestRegisterIntegration|TestLoginIntegration|TestLogoutIntegration|TestMiddlewareIntegration|TestCheckInsIntegration|TestCheckInCooldown|TestCheckInsReadIntegration' -v ./internal/api
+# PostgreSQL integration tests of the HTTP endpoints (registration, login, logout, middleware, profile, check-ins, cooldown, reads)
+go test -run 'TestRegisterIntegration|TestLoginIntegration|TestLogoutIntegration|TestMiddlewareIntegration|TestMeIntegration|TestCheckInsIntegration|TestCheckInCooldown|TestCheckInsReadIntegration' -v ./internal/api
 
 # Migrations, pool and repository integration tests
 go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestMigrations|TestNewDBPool' -v ./internal/db
