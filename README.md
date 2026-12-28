@@ -1,6 +1,6 @@
 # truscheck
 
-Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication and logout, rate limiting of the auth endpoints, authenticated check-in creation with cooldown, current check-in state (including the remaining cooldown) and check-in history endpoints, and a PostgreSQL connection pool.
+Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication and logout, rate limiting of the auth endpoints, authenticated check-in creation with cooldown, current check-in state (including the remaining cooldown), check-in history and aggregated check-in statistics endpoints, and a PostgreSQL connection pool.
 
 ## Requirements
 
@@ -155,7 +155,7 @@ Unsupported HTTP methods return `405 Method Not Allowed`.
 
 ## API
 
-The HTTP contract is also described in [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.0.3, version 0.3.0); the sections below document the same behaviour in prose.
+The HTTP contract is also described in [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.0.3, version 0.4.0); the sections below document the same behaviour in prose.
 
 `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are rate limited per client IP: each endpoint accepts at most 10 requests per minute from one IP. Further requests are rejected before body validation and password hashing with `429 Too Many Requests`, `Content-Type: application/json`, `Retry-After` (integer seconds, at least 1) and body `{"error":"too many requests"}`. Rate-limited requests are not logged. Other endpoints are not rate limited.
 
@@ -289,7 +289,7 @@ Authentication middleware (`requireAuth`):
 - returns `500 Internal Server Error` with `{"error":"internal server error"}` on database or internal failure (cause logged server-side only);
 - on success stores the authenticated user ID in the request context for the protected handler; handlers must read the user ID only from that context, never from the request body, query, path or other headers.
 
-`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. The protected endpoints are `POST /api/v1/auth/logout` (see [Logout](#logout)), `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)), `GET /api/v1/me` (see [Current user profile](#current-user-profile)) and `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)): each is wrapped by `requireAuth` and reads the authenticated user ID and token hash only from the request context. `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405 Method Not Allowed` with `Allow: POST` for `GET`.
+`GET /health`, `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are public and require no token. The protected endpoints are `POST /api/v1/auth/logout` (see [Logout](#logout)), `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)), `GET /api/v1/me` (see [Current user profile](#current-user-profile)), `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)) and `GET /api/v1/stats` (see [Check-in statistics](#check-in-statistics)): each is wrapped by `requireAuth` and reads the authenticated user ID and token hash only from the request context. `GET /api/v1/check-ins` is not a route: the path belongs to `POST` only and answers `405 Method Not Allowed` with `Allow: POST` for `GET`.
 
 MVP limitations: there is no refresh token, session rotation or automatic cleanup of expired sessions. The token of the current request can be revoked early with `POST /api/v1/auth/logout`; other sessions of the same user stay valid until their `expires_at` (24 hours after login). Expired and revoked tokens are rejected on authentication.
 
@@ -421,7 +421,7 @@ Check-in errors are static JSON `{"error":"..."}` with `Content-Type: applicatio
 
 The `500` body contains no database or internal error details; the cause is logged server-side only.
 
-`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in paths remain the standard `ServeMux` plain-text responses, not JSON: `GET /api/v1/check-ins` answers `405` with `Allow: POST` (the path is for check-in creation only; history lives at `/api/v1/me/check-ins`), and `PUT`, `POST` or `DELETE` on `/api/v1/check-ins/current`, `/api/v1/me` or `/api/v1/me/check-ins` answer `405` with `Allow: GET, HEAD`.
+`404 Not Found` for unknown routes and `405 Method Not Allowed` for unsupported methods on the check-in paths remain the standard `ServeMux` plain-text responses, not JSON: `GET /api/v1/check-ins` answers `405` with `Allow: POST` (the path is for check-in creation only; history lives at `/api/v1/me/check-ins`), and `PUT`, `POST` or `DELETE` on `/api/v1/check-ins/current`, `/api/v1/me`, `/api/v1/me/check-ins` or `/api/v1/stats` answer `405` with `Allow: GET, HEAD`.
 
 Logging: a successful check-in logs `check-in created` with `check_in_id`, `user_id`, `status` and `created_at` (UTC). Server-side failures log `check-in creation failed` with the error cause. Access tokens, token hashes, passwords, request bodies and cooldown values are never logged; `400`, `401`, `413` and `415` responses are not logged with request values. A `429` cooldown rejection is not logged as `check-in created` and not logged as a server failure.
 
@@ -531,6 +531,48 @@ The `500` body contains no database or internal error details; the cause is logg
 
 Logging: successful reads are not logged. A server-side failure logs `check-in history failed` with the error cause; access tokens, token hashes, passwords, user IDs, query strings, cursors, limits and response values are never logged.
 
+### Check-in statistics
+
+```http
+GET /api/v1/stats
+Authorization: Bearer <access_token>
+```
+
+Returns aggregated statistics of the latest check-in of every user with at least one check-in, country-wide (all cities) and per city. The endpoint is read-only.
+
+Calculation rules:
+
+- Every user with at least one row in `check_ins` counts, across all cities; users without check-ins are excluded.
+- A user's state is their latest check-in ordered by `created_at DESC, id DESC`, regardless of how old it is — there is no time window ("now" is simply the user's latest check-in).
+- `users_with_checkins` is the number of counted users (country or city).
+- `not_wearing_underwear_percent = round(not_wearing_count * 100 / users_with_checkins)` (rounded with `math.Round`) and `wearing_underwear_percent = 100 - not_wearing_underwear_percent`, so when `users_with_checkins > 0` the two percentages sum to exactly `100`. When `users_with_checkins = 0`, both percentages are `0`.
+- `cities` contains one row per city (`users.city`) computed only from that city's users with check-ins; cities without such users are absent. `cities` is always an array (`[]`, never `null`) ordered by city name ascending. The country totals equal the sum of the city counts.
+
+Successful response example (`200 OK`, `Content-Type: application/json`):
+
+```json
+{"wearing_underwear_percent":73,"not_wearing_underwear_percent":27,"users_with_checkins":1234,"cities":[{"city":"Другой","wearing_underwear_percent":73,"not_wearing_underwear_percent":27,"users_with_checkins":1234}]}
+```
+
+Nobody has check-ins yet:
+
+```json
+{"wearing_underwear_percent":0,"not_wearing_underwear_percent":0,"users_with_checkins":0,"cities":[]}
+```
+
+Error responses:
+
+| Case | Status | Body |
+|---|---|---|
+| Any query parameter or malformed query string | `400 Bad Request` | `{"error":"invalid request"}` |
+| Missing, malformed, unknown, expired or revoked bearer token | `401 Unauthorized` | `{"error":"unauthorized"}` |
+| Method other than `GET` | `405 Method Not Allowed` (with `Allow: GET, HEAD`) | ServeMux plain text |
+| Any internal or database failure | `500 Internal Server Error` | `{"error":"internal server error"}` |
+
+The `500` body contains no database or internal error details; the cause is logged server-side only.
+
+Logging: successful reads are not logged. A server-side failure logs `check-in statistics failed` with the error cause; access tokens, token hashes, passwords, user IDs, query strings and response values are never logged.
+
 ## Users schema and model
 
 | Column | Type | Constraints |
@@ -596,7 +638,7 @@ Package `internal/session` provides `Create`, `GetByTokenHash` and `DeleteByToke
 - `GetByTokenHash` returns expired sessions as well; expiry is enforced by the authentication middleware.
 - `DeleteByTokenHash` deletes the session row of the given hash; deleting a missing hash succeeds and changes nothing (logout is idempotent at the repository level), and an empty or whitespace-only hash returns `ErrInvalidTokenHash` without querying the database.
 
-Package `internal/checkin` provides `Create`, `Latest` and `ListByUser` for the `check_ins` table with a `context.Context` and parameterized queries; check-ins are immutable, so there are no update or delete methods.
+Package `internal/checkin` provides `Create`, `Latest`, `ListByUser` and `Stats` for the `check_ins` table with a `context.Context` and parameterized queries; check-ins are immutable, so there are no update or delete methods.
 
 - `Create` rejects invalid input with `ErrInvalidUserID`, `ErrInvalidStatus` or `ErrInvalidCooldown` without querying the database.
 - `Create` takes the cooldown in its parameters, generates the UUID v4 in Go and runs the cooldown check and the insert atomically in one transaction under a per-user advisory lock, using `clock_timestamp()` for both the check and the new row; it returns the created row with `created_at` converted to UTC.
@@ -605,9 +647,10 @@ Package `internal/checkin` provides `Create`, `Latest` and `ListByUser` for the 
 - `Latest` takes the user id and the cooldown and returns `LatestState{CheckIn, Remaining}`: the user's latest check-in ordered by `created_at DESC, id DESC` plus the remaining cooldown (`0` when the cooldown has expired), computed with database time (`clock_timestamp()`); when the user has no check-ins it returns an error matching both `ErrNotFound` and `pgx.ErrNoRows` (the same not-found contract as `internal/user` and `internal/session`). A nil `user_id` returns `ErrInvalidUserID` and a non-positive cooldown returns `ErrInvalidCooldown` without querying the database (user id is validated first).
 - `ListByUser` takes `ListCheckInsParams{UserID, Limit, Cursor}` and returns a `HistoryPage{Items, NextCursor}`: only the given user's rows ordered `created_at DESC, id DESC`, at most `Limit` items, with `NextCursor` set to the last returned row when more rows exist (the query fetches `Limit+1` rows) and `nil` on the last page. `Items` is never `nil` (an empty slice for no rows), and a given cursor returns strictly older rows through the keyset predicate `(created_at, id) < (cursor.CreatedAt, cursor.ID)`.
 - `ListByUser` accepts `Limit` in `1..MaxHistoryLimit` (`DefaultHistoryLimit` = 20, `MaxHistoryLimit` = 100) and a cursor with a non-zero `CreatedAt` and a non-nil `ID`; invalid input returns `ErrInvalidUserID`, `ErrInvalidLimit` or `ErrInvalidCursor` without querying the database.
-- `Latest` and `ListByUser` are read-only parameterized `SELECT`s (no transaction, lock or write); `created_at` is returned in UTC.
+- `Stats` takes only the context and returns `Stats{WearingUnderwearPercent, NotWearingUnderwearPercent, UsersWithCheckins, Cities}`: one SQL statement takes the latest check-in of every user (`DISTINCT ON (check_ins.user_id)` ordered by `user_id, created_at DESC, id DESC`), joins `users` for `city` and counts the statuses per city (`ORDER BY users.city ASC`); percentages are computed in Go from those counts (not-wearing rounded with `math.Round`, wearing as `100 - not_wearing`, both `0` at a zero total), `Cities` is never `nil`, and the country totals are the sums of the city counts.
+- `Latest`, `ListByUser` and `Stats` are read-only parameterized `SELECT`s (no transaction, lock or write); `created_at` is returned in UTC.
 
-User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), logout as `POST /api/v1/auth/logout` (see [Logout](#logout)), the current user profile as `GET /api/v1/me` (see [Current user profile](#current-user-profile)), check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), current check-in state as `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)) and check-in history as `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)). Password reset and other endpoints are not implemented yet.
+User registration exists as `POST /api/v1/auth/register` (see [User registration](#user-registration)), login as `POST /api/v1/auth/login` (see [Login](#login)), logout as `POST /api/v1/auth/logout` (see [Logout](#logout)), the current user profile as `GET /api/v1/me` (see [Current user profile](#current-user-profile)), check-in creation as `POST /api/v1/check-ins` (see [Create check-in](#create-check-in)), current check-in state as `GET /api/v1/check-ins/current` (see [Current check-in state](#current-check-in-state)), check-in history as `GET /api/v1/me/check-ins` (see [Check-in history](#check-in-history)) and aggregated check-in statistics as `GET /api/v1/stats` (see [Check-in statistics](#check-in-statistics)). Password reset and other endpoints are not implemented yet.
 
 ## Project layout
 
@@ -688,13 +731,13 @@ go test -v ./internal/db
 go test -v ./internal/api
 ```
 
-`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger. `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout, profile and check-in endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set.
+`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger. `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout, profile, check-in and statistics endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set.
 
 Database-backed tests (skipped without `TEST_DB_*`):
 
 ```powershell
-# PostgreSQL integration tests of the HTTP endpoints (registration, login, logout, middleware, profile, check-ins, cooldown, reads)
-go test -run 'TestRegisterIntegration|TestLoginIntegration|TestLogoutIntegration|TestMiddlewareIntegration|TestMeIntegration|TestCheckInsIntegration|TestCheckInCooldown|TestCheckInsReadIntegration' -v ./internal/api
+# PostgreSQL integration tests of the HTTP endpoints (registration, login, logout, middleware, profile, check-ins, cooldown, reads, statistics)
+go test -run 'TestRegisterIntegration|TestLoginIntegration|TestLogoutIntegration|TestMiddlewareIntegration|TestMeIntegration|TestCheckInsIntegration|TestCheckInCooldown|TestCheckInsReadIntegration|TestStatsIntegration' -v ./internal/api
 
 # Migrations, pool and repository integration tests
 go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestMigrations|TestNewDBPool' -v ./internal/db
