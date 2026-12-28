@@ -1,11 +1,12 @@
 openapi: 3.0.3
 info:
   title: truscheck API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     HTTP API of the truscheck backend: health check, registration, login with bearer-token authentication,
     logout with session revocation, current user profile, check-in creation with per-user cooldown, current
-    check-in state (including the remaining cooldown) and check-in history.
+    check-in state (including the remaining cooldown), check-in history and aggregated check-in statistics
+    (country-wide and per city).
 
     Common rules (see README.md for the full contract):
     - JSON request bodies must be sent with `Content-Type: application/json`, must be a single strict JSON object
@@ -32,6 +33,7 @@ tags:
   - name: Auth
   - name: Check-ins
   - name: Users
+  - name: Stats
 paths:
   /health:
     get:
@@ -378,6 +380,67 @@ paths:
           $ref: '#/components/responses/InternalError'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/stats:
+    get:
+      tags: [Stats]
+      summary: Get aggregated check-in statistics
+      description: |
+        Returns aggregated statistics of the latest check-in of every user with at least one check-in,
+        country-wide (all cities) and per city.
+
+        Calculation:
+        - Every user with at least one row in `check_ins` counts; users without check-ins are excluded.
+        - A user's state is their latest check-in (`created_at DESC, id DESC`), regardless of its age:
+          there is no time window.
+        - `users_with_checkins` is the number of counted users (country or city).
+        - `not_wearing_underwear_percent = round(not_wearing_count * 100 / users_with_checkins)` and
+          `wearing_underwear_percent = 100 - not_wearing_underwear_percent`, so when
+          `users_with_checkins > 0` the percentages sum to exactly `100`; when it is `0`, both are `0`.
+        - Per-city rows use `users.city` and only count that city's users with check-ins; cities without
+          such users are absent. `cities` is always an array and is ordered by city name ascending. The
+          country totals equal the sum of the city counts.
+
+        No query parameters are accepted: any query parameter returns `400 {"error":"invalid request"}`.
+        Successful reads are not logged. A server-side failure returns `500 {"error":"internal server
+        error"}` without internal details and logs `check-in statistics failed` with the error cause;
+        access tokens, token hashes, secrets and request values are never logged.
+      operationId: getStats
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Aggregated check-in statistics.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsResponse'
+              examples:
+                withCities:
+                  summary: Users with check-ins in several cities
+                  value:
+                    wearing_underwear_percent: 73
+                    not_wearing_underwear_percent: 27
+                    users_with_checkins: 1234
+                    cities:
+                      - city: Другой
+                        wearing_underwear_percent: 73
+                        not_wearing_underwear_percent: 27
+                        users_with_checkins: 1234
+                empty:
+                  summary: Nobody has check-ins yet
+                  value:
+                    wearing_underwear_percent: 0
+                    not_wearing_underwear_percent: 0
+                    users_with_checkins: 0
+                    cities: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
 components:
   securitySchemes:
     bearerAuth:
@@ -586,6 +649,65 @@ components:
           type: string
           nullable: true
           description: Opaque cursor for the next page, or `null` on the last page.
+    CityStats:
+      type: object
+      description: |
+        Latest-status statistics of the users with check-ins in one city. Percentages are computed from the
+        latest check-in of that city's users and sum to `100` when `users_with_checkins > 0`; both are `0`
+        when it is `0`.
+      required: [city, wearing_underwear_percent, not_wearing_underwear_percent, users_with_checkins]
+      properties:
+        city:
+          type: string
+          description: City name from `users.city`.
+          example: Другой
+        wearing_underwear_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Percentage of users whose latest check-in is `wearing_underwear` (`100 - not_wearing_underwear_percent`).
+          example: 67
+        not_wearing_underwear_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Percentage of users whose latest check-in is `not_wearing_underwear`, rounded with `math.Round`.
+          example: 33
+        users_with_checkins:
+          type: integer
+          minimum: 0
+          description: Number of users of the city with at least one check-in.
+          example: 3
+    StatsResponse:
+      type: object
+      description: |
+        Aggregated latest-status statistics for all cities and per city. `cities` is always an array
+        (empty `[]`, never `null`) ordered by city name ascending; `cities` only contains cities with users
+        that have at least one check-in.
+      required: [wearing_underwear_percent, not_wearing_underwear_percent, users_with_checkins, cities]
+      properties:
+        wearing_underwear_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Country-wide percentage of users whose latest check-in is `wearing_underwear` (`100 - not_wearing_underwear_percent`).
+          example: 73
+        not_wearing_underwear_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Country-wide percentage of users whose latest check-in is `not_wearing_underwear`, rounded with `math.Round`.
+          example: 27
+        users_with_checkins:
+          type: integer
+          minimum: 0
+          description: Number of users with at least one check-in in all cities.
+          example: 1234
+        cities:
+          type: array
+          description: Per-city statistics ordered by city name ascending; empty array when nobody has check-ins.
+          items:
+            $ref: '#/components/schemas/CityStats'
   responses:
     BadRequest:
       description: Invalid request (validation, malformed or unknown-field JSON, invalid query parameters).
