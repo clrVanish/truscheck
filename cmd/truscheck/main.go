@@ -16,6 +16,7 @@ import (
 	"truscheck/internal/api"
 	"truscheck/internal/config"
 	"truscheck/internal/db"
+	"truscheck/internal/web"
 )
 
 const (
@@ -59,7 +60,8 @@ func run(
 		"name", cfg.DB.Name,
 	)
 
-	handler := api.NewHandler(pool, cfg.CheckInCooldown, logger)
+	apiHandler := api.NewHandler(pool, cfg.CheckInCooldown, logger)
+	handler := web.NewHandler(apiHandler, logger)
 
 	listener, err := listen("tcp", cfg.Addr)
 	if err != nil {
