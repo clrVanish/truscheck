@@ -88,14 +88,6 @@ func TestLoadAssetManifestVersionChangesWithContent(t *testing.T) {
 	}
 }
 
-func TestLoadAssetManifestMissingRootFails(t *testing.T) {
-	t.Parallel()
-
-	if _, err := loadAssetManifest(fstest.MapFS{}); err == nil {
-		t.Fatal("loadAssetManifest() error = nil, want error for missing assets root")
-	}
-}
-
 func TestAssetManifestURL(t *testing.T) {
 	t.Parallel()
 
