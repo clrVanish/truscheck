@@ -1,6 +1,6 @@
 # truscheck
 
-Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication and logout, rate limiting of the auth endpoints, authenticated check-in creation with cooldown, current check-in state (including the remaining cooldown), check-in history and aggregated check-in statistics endpoints, and a PostgreSQL connection pool.
+Go backend for Truscheck: HTTP server with a health check endpoint, user registration, login with bearer-token authentication and logout, rate limiting of the auth endpoints, authenticated check-in creation with cooldown, current check-in state (including the remaining cooldown), check-in history and aggregated check-in statistics endpoints, a PostgreSQL connection pool, and a Go-rendered web UI skeleton (`internal/web`).
 
 ## Requirements
 
@@ -152,6 +152,26 @@ ok
 Unknown routes return `404 Not Found`.
 
 Unsupported HTTP methods return `405 Method Not Allowed`.
+
+## Web pages (skeleton)
+
+The same HTTP server (same port, no separate frontend service) serves the initial web UI skeleton. Real screens, protection, sessions and JavaScript screen logic are delivered in later tasks; for now the pages are minimal `html/template` stubs in the base template.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/` | Home stub |
+| GET | `/login` | Login stub |
+| GET | `/register` | Registration stub |
+| GET | `/history` | History stub |
+| GET | `/stats` | Statistics stub |
+| GET | `/assets/{version}/{path}` | Embedded design-system assets (versioned) |
+
+- **Templates:** `internal/web/templates/` — `base.html` (`<html lang="ru">`, viewport meta, skip-link, `<main id="main">`, local font preloads, stylesheet and SVG favicon), one minimal page per route, and reusable inline SVG partials (`icon-eye`, `icon-eye-off`, `icon-copy`, `icon-check`, `icon-logout`, `illustration-underwear`).
+- **Design system:** `internal/web/assets/css/app.css` — framework-less mobile-first CSS with `@layer reset, base, layout, components, utilities`, the dark palette tokens (`#0F0F11`, `#141318`, `#1D1C21`, `#7C8BFE`, `#F2F2F4`, `#88888A`, `#48474D`, `#D1595B`), base components/states (button, field, card, link, error banner, spinner, skeleton, visually-hidden, skip-link), hover only under `(hover: hover) and (pointer: fine)`, 2 px accent `:focus-visible` outline, reduced-motion handling, ≥44 px touch targets and a 768 px breakpoint.
+- **Fonts:** self-hosted **Montserrat** (display/headings/buttons/numbers) and **Inter** (body) woff2 subsets with Cyrillic and Latin ranges, `font-display: swap`, stored under `internal/web/assets/fonts/`; no external CDN. OFL 1.1 license texts are in `internal/web/assets/fonts/OFL-Inter.txt` and `internal/web/assets/fonts/OFL-Montserrat.txt`.
+- **Static caching:** assets are embedded with `go:embed` and referenced only through versioned URLs `/assets/<16-hex content hash>/<path>`; successful asset responses use `Cache-Control: public, max-age=31536000, immutable`. Wrong versions and unknown paths return `404`.
+- **Security headers (web responses only):** `Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`; HTML is `text/html; charset=utf-8`. `/health` and `/api/v1/*` responses are delegated unchanged and do not get these headers.
+- **Tests:** `internal/web` covers CSS/tokens, fonts/licenses, SVG partials, asset versioning/caching, template rendering, CSP/headers and API delegation; `cmd/truscheck/web_test.go` verifies the real `run()` composition.
 
 ## API
 
@@ -658,6 +678,7 @@ User registration exists as `POST /api/v1/auth/register` (see [User registration
 cmd/truscheck/       entry point: main, HTTP server lifecycle, shutdown, JSON logger
 internal/config/     environment configuration
 internal/api/        HTTP routes, handlers, middleware, rate limiting, JSON helpers
+internal/web/        web pages: templates, embedded CSS/fonts/SVG assets, security headers
 internal/auth/       Argon2id hashing/verification, recovery codes, access tokens
 internal/user/       user model and repository
 internal/session/    session model and repository
@@ -729,9 +750,10 @@ go test -v ./internal/session
 go test -v ./internal/checkin
 go test -v ./internal/db
 go test -v ./internal/api
+go test -v ./internal/web
 ```
 
-`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger. `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout, profile, check-in and statistics endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set.
+`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger (plus the web+API composition in `web_test.go`). `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout, profile, check-in and statistics endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. `internal/web` covers the web skeleton: embedded assets and versioning, CSS design-system invariants, SVG icons/illustration, templates and stub pages, security headers and API delegation (no database).
 
 Database-backed tests (skipped without `TEST_DB_*`):
 
