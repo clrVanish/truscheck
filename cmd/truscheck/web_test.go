@@ -102,6 +102,59 @@ func TestRunServesWebPagesAndAPI(t *testing.T) {
 		t.Errorf("GET /health should not have web CSP header, got %q", got)
 	}
 
+	if got := loginResp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET /login Cache-Control = %q, want no-store", got)
+	}
+	loginCookies := loginResp.Header.Values("Set-Cookie")
+	if len(loginCookies) == 0 {
+		t.Fatal("GET /login did not set a pre-login CSRF cookie")
+	}
+	foundSecureCSRF := false
+	for _, setCookie := range loginCookies {
+		if strings.HasPrefix(setCookie, "__Host-truscheck_csrf=") && strings.Contains(setCookie, "; Secure") && strings.Contains(setCookie, "HttpOnly") {
+			foundSecureCSRF = true
+		}
+	}
+	if !foundSecureCSRF {
+		t.Errorf("GET /login Set-Cookie = %q, want __Host-truscheck_csrf with Secure", loginCookies)
+	}
+
+	noRedirectClient := &http.Client{
+		Timeout: time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	homeResp, err := noRedirectClient.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, homeResp.Body)
+	homeResp.Body.Close()
+	if homeResp.StatusCode != http.StatusSeeOther {
+		t.Errorf("GET / without session status = %d, want 303", homeResp.StatusCode)
+	}
+	if got := homeResp.Header.Get("Location"); got != "/login" {
+		t.Errorf("GET / without session Location = %q, want /login", got)
+	}
+	if got := homeResp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET / without session Cache-Control = %q, want no-store", got)
+	}
+
+	logoutResp, err := noRedirectClient.Get(baseURL + "/logout")
+	if err != nil {
+		t.Fatalf("GET /logout: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, logoutResp.Body)
+	logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET /logout status = %d, want 405", logoutResp.StatusCode)
+	}
+	if got := logoutResp.Header.Get("Allow"); !strings.Contains(got, http.MethodPost) {
+		t.Errorf("GET /logout Allow = %q, want POST", got)
+	}
+
 	meResp, err := client.Get(baseURL + "/api/v1/me")
 	if err != nil {
 		t.Fatalf("GET /api/v1/me: %v", err)
