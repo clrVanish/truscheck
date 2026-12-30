@@ -15,12 +15,17 @@ Go backend for Truscheck: HTTP server with a health check endpoint, user registr
 
 ```powershell
 $env:DB_PASSWORD = "your-password"
+$env:WEB_COOKIE_SECURE = "false"
 
 go run ./cmd/truscheck
 ```
 
 `DB_PASSWORD` is required. Without it the application exits at startup with a configuration error.
 If PostgreSQL is not reachable, the application also exits (connection timeout is 5 seconds).
+
+Web session and CSRF cookies are `Secure` by default (`WEB_COOKIE_SECURE=true`), so they are meant for
+HTTPS; for local `http://` development set `WEB_COOKIE_SECURE=false` explicitly (otherwise the browser
+will not send the session cookie back and login will not stick).
 
 By default, the server listens on `:5000`.
 
@@ -35,6 +40,7 @@ The HTTP server is started with timeouts: `ReadHeaderTimeout` 5 seconds, `ReadTi
 |---|---|---|
 | `HTTP_ADDR` | HTTP server address in host:port format | `:5000` |
 | `LOG_LEVEL` | Logging level: DEBUG, INFO, WARN, ERROR | `INFO` |
+| `WEB_COOKIE_SECURE` | Web cookie `Secure` flag and `__Host-` name prefix: `true` or `false` | `true` |
 
 ### Database configuration
 
@@ -153,25 +159,34 @@ Unknown routes return `404 Not Found`.
 
 Unsupported HTTP methods return `405 Method Not Allowed`.
 
-## Web pages (skeleton)
+## Web pages
 
-The same HTTP server (same port, no separate frontend service) serves the initial web UI skeleton. Real screens, protection, sessions and JavaScript screen logic are delivered in later tasks; for now the pages are minimal `html/template` stubs in the base template.
+The same HTTP server (same port, no separate frontend service) serves the web pages, the BFF authorization layer and the embedded assets. Real screen markup, navigation, the logout button, full login/registration forms and screen JavaScript are delivered in later tasks; the pages are minimal `html/template` stubs using the shared base template.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/` | Home stub |
-| GET | `/login` | Login stub |
-| GET | `/register` | Registration stub |
-| GET | `/history` | History stub |
-| GET | `/stats` | Statistics stub |
+| GET | `/` | Home stub (session required) |
+| GET | `/login` | Login stub; issues the pre-login CSRF cookie; `?expired=1` shows «Сессия истекла. Войдите снова.» |
+| POST | `/login` | Form login (`username`, `password`, `_csrf`) → session cookie, `303 /` |
+| GET | `/register` | Registration stub; issues the pre-login CSRF cookie |
+| GET | `/history` | History stub (session required) |
+| GET | `/stats` | Statistics stub (session required) |
+| POST | `/logout` | Logout (`_csrf` + session cookie) → clears cookies, `Clear-Site-Data`, `303 /login` |
+| GET | `/logout` | `405 Method Not Allowed` with `Allow: POST` |
 | GET | `/assets/{version}/{path}` | Embedded design-system assets (versioned) |
 
-- **Templates:** `internal/web/templates/` — `base.html` (`<html lang="ru">`, viewport meta, skip-link, `<main id="main">`, local font preloads, stylesheet and SVG favicon), one minimal page per route, and reusable inline SVG partials (`icon-eye`, `icon-eye-off`, `icon-copy`, `icon-check`, `icon-logout`, `illustration-underwear`).
+- **Session cookie:** after a successful login the API `access_token` is stored only in an `HttpOnly`, `SameSite=Lax`, `Path=/`, `Domain`-less cookie named `truscheck_session` (or `__Host-truscheck_session` when `WEB_COOKIE_SECURE=true`, which also sets `Secure`); `Max-Age` is the remaining lifetime up to `expires_at` (capped at 24h, at least 1s for a positive lifetime). The cookie value is never logged, rendered in HTML or put in URLs. An unknown/expired token gets `401` from the API, so the web layer clears the cookie and redirects to `/login?expired=1`.
+- **CSRF:** every mutating web `POST` route requires the `_csrf` form field verified on the server against a signed double-submit cookie (`truscheck_csrf` / `__Host-truscheck_csrf` before login; `truscheck_session_csrf` / `__Host-truscheck_session_csrf` bound to the session access token after login). Tokens are cryptographically random (`HMAC-SHA256` over a per-process key), accepted only from the POST body (never the query), never logged; a missing or invalid token returns a neutral `403` HTML page. `POST /login` uses the pre-login token; `POST /logout` uses the session token; `POST /register` and `POST /check-in` are added later with the same middleware.
+- **In-process API calls:** the web layer calls the existing `api.NewHandler` in process (no network loopback) with the original client `RemoteAddr` (so the per-IP login/register rate limit sees the real client IP), `Authorization: Bearer <token>` from the session cookie and the unchanged JSON contract, with a 5s timeout. Upstream `5xx`/timeout errors produce a neutral error page without details.
+- **Page protection:** `/`, `/history`, `/stats` validate the session cookie through `GET /api/v1/me`: no cookie → `303 /login`; API `401` → clear session and session CSRF cookies, `303 /login?expired=1`; `200` → `id`/`username`/`city` are stored in the request context for the page header; API `500`/timeout → neutral `500` error page with a «Повторить» link, cookie kept.
+- **Logout:** `POST /logout` verifies the session CSRF token, calls `POST /api/v1/auth/logout` with the bearer token; `204` and `401` clear the session and session CSRF cookies (`Max-Age=0`), set `Clear-Site-Data: "cache", "cookies", "storage"` and redirect `303 /login`; `500`/timeout shows «Не удалось выйти. Попробуйте ещё раз.» and keeps the cookies.
+- **Caching and redirects:** private pages, login/register pages, web `POST` routes, redirects and error pages answer `Cache-Control: no-store`; static assets keep the immutable cache; `/health` and `/api/v1/*` are delegated unchanged (no web headers, no `no-store`). Redirects only target internal paths (`/login`, `/login?expired=1`, `/`); open redirects are rejected.
+- **Templates and error pages:** `internal/web/templates/` — `base.html` (`<html lang="ru">`, viewport meta, skip-link, `<main id="main">`, local font preloads, stylesheet and SVG favicon), one minimal page per route, an `error.html` page (heading, message, optional «Повторить» link) and reusable inline SVG partials (`icon-eye`, `icon-eye-off`, `icon-copy`, `icon-check`, `icon-logout`, `illustration-underwear`).
 - **Design system:** `internal/web/assets/css/app.css` — framework-less mobile-first CSS with `@layer reset, base, layout, components, utilities`, the dark palette tokens (`#0F0F11`, `#141318`, `#1D1C21`, `#7C8BFE`, `#F2F2F4`, `#88888A`, `#48474D`, `#D1595B`), base components/states (button, field, card, link, error banner, spinner, skeleton, visually-hidden, skip-link), hover only under `(hover: hover) and (pointer: fine)`, 2 px accent `:focus-visible` outline, reduced-motion handling, ≥44 px touch targets and a 768 px breakpoint.
 - **Fonts:** self-hosted **Montserrat** (display/headings/buttons/numbers) and **Inter** (body) woff2 subsets with Cyrillic and Latin ranges, `font-display: swap`, stored under `internal/web/assets/fonts/`; no external CDN. OFL 1.1 license texts are in `internal/web/assets/fonts/OFL-Inter.txt` and `internal/web/assets/fonts/OFL-Montserrat.txt`.
 - **Static caching:** assets are embedded with `go:embed` and referenced only through versioned URLs `/assets/<16-hex content hash>/<path>`; successful asset responses use `Cache-Control: public, max-age=31536000, immutable`. Wrong versions and unknown paths return `404`.
 - **Security headers (web responses only):** `Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`; HTML is `text/html; charset=utf-8`. `/health` and `/api/v1/*` responses are delegated unchanged and do not get these headers.
-- **Tests:** `internal/web` covers CSS/tokens, fonts/licenses, SVG partials, asset versioning/caching, template rendering, CSP/headers and API delegation; `cmd/truscheck/web_test.go` verifies the real `run()` composition.
+- **Tests:** `internal/web` covers CSS/tokens, fonts/licenses, SVG partials, asset versioning/caching, template rendering, CSP/headers, API delegation, cookies, CSRF, page protection, logout, minimal login and error pages (with a stub API handler); `session_integration_test.go` runs the login → protected page → logout flow and the per-IP rate limit against the real API and PostgreSQL (skipped without `TEST_DB_*`); `cmd/truscheck/web_test.go` verifies the real `run()` composition and the `WEB_COOKIE_SECURE` setting.
 
 ## API
 
@@ -678,7 +693,7 @@ User registration exists as `POST /api/v1/auth/register` (see [User registration
 cmd/truscheck/       entry point: main, HTTP server lifecycle, shutdown, JSON logger
 internal/config/     environment configuration
 internal/api/        HTTP routes, handlers, middleware, rate limiting, JSON helpers
-internal/web/        web pages: templates, embedded CSS/fonts/SVG assets, security headers
+internal/web/        web pages: templates, session cookies, CSRF, page protection, logout, embedded assets, headers
 internal/auth/       Argon2id hashing/verification, recovery codes, access tokens
 internal/user/       user model and repository
 internal/session/    session model and repository
@@ -753,7 +768,7 @@ go test -v ./internal/api
 go test -v ./internal/web
 ```
 
-`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger (plus the web+API composition in `web_test.go`). `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout, profile, check-in and statistics endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. `internal/web` covers the web skeleton: embedded assets and versioning, CSS design-system invariants, SVG icons/illustration, templates and stub pages, security headers and API delegation (no database).
+`cmd/truscheck` covers configuration errors at startup, the `run()` lifecycle, server timeouts, graceful shutdown and the logger (plus the web+API composition in `web_test.go`). `internal/config` covers configuration parsing and validation (`HTTP_ADDR`, `LOG_LEVEL`, `DB_*`, `CHECKIN_COOLDOWN`). `internal/auth` covers password validation/hashing/verification, the Argon2id concurrency limit, recovery code and access token generation/hashing. `internal/user`, `internal/session` and `internal/checkin` cover domain validation and the repositories. `internal/db` covers the pool configuration and the goose migrations. `internal/api` covers the HTTP handlers, authentication middleware, rate limiting, logout, profile, check-in and statistics endpoints with `httptest` stubs; its integration tests are skipped unless `TEST_DB_*` (`TEST_DB_USER` with `CREATEDB`) are set. `internal/web` covers the web skeleton and session layer: embedded assets and versioning, CSS design-system invariants, SVG icons/illustration, templates and stub pages, security headers, API delegation, session/CSRF cookies, page protection, logout, minimal login and error pages (no database for unit tests); its integration test needs `TEST_DB_*`.
 
 Database-backed tests (skipped without `TEST_DB_*`):
 
@@ -766,6 +781,7 @@ go test -run 'TestUsers|TestSessions|TestCheckInsMigration|TestMigrations|TestNe
 go test -run 'TestUserRepository' -v ./internal/user
 go test -run 'TestSessionRepository' -v ./internal/session
 go test -run 'TestCheckInRepository' -v ./internal/checkin
+go test -run 'TestWebSessionIntegration' -v ./internal/web
 
 # Run everything with the test database configured, including race detection
 go test -count=1 ./...
