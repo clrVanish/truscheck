@@ -22,6 +22,7 @@ func setConfigEnv(t *testing.T, addr, level string) {
 		envDBUser,
 		envDBSSLMode,
 		envCheckInCooldown,
+		envWebCookieSecure,
 	} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
@@ -129,6 +130,60 @@ func TestLoadConfig(t *testing.T) {
 
 			if gotConfig.LogLevel == nil {
 				t.Fatal("Load() LogLevel = nil, want non-nil")
+			}
+		})
+	}
+}
+
+func TestLoadConfigWebCookieSecure(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		unset   bool
+		want    bool
+		wantErr bool
+	}{
+		{name: "default secure", unset: true, want: true},
+		{name: "explicit true", value: "true", want: true},
+		{name: "explicit false", value: "false", want: false},
+		{name: "empty", value: "", wantErr: true},
+		{name: "uppercase", value: "TRUE", wantErr: true},
+		{name: "number", value: "1", wantErr: true},
+		{name: "word", value: "yes", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setConfigEnv(t, ":5000", logLevelInfo)
+
+			if tc.unset {
+				if err := os.Unsetenv(envWebCookieSecure); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				t.Setenv(envWebCookieSecure, tc.value)
+			}
+
+			gotConfig, err := Load()
+
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidWebCookieSecure) {
+					t.Fatalf("Load() error = %v, want %v", err, ErrInvalidWebCookieSecure)
+				}
+
+				if gotConfig != (Config{}) {
+					t.Fatalf("Load() config = %+v, want empty config", gotConfig)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("Load() error = %v, want nil", err)
+			}
+
+			if gotConfig.WebCookieSecure != tc.want {
+				t.Errorf("Load() WebCookieSecure = %v, want %v", gotConfig.WebCookieSecure, tc.want)
 			}
 		})
 	}
