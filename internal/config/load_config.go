@@ -44,6 +44,9 @@ const (
 
 	envCheckInCooldown     = "CHECKIN_COOLDOWN"
 	DefaultCheckInCooldown = time.Hour
+
+	envWebCookieSecure     = "WEB_COOKIE_SECURE"
+	DefaultWebCookieSecure = true
 )
 
 var (
@@ -54,6 +57,8 @@ var (
 	ErrInvalidDBSSLMode  = errors.New("invalid DB_SSLMODE, expected one of: disable, allow, prefer, require, verify-ca, verify-full")
 
 	ErrInvalidCheckInCooldown = errors.New("invalid CHECKIN_COOLDOWN, expected positive duration in s, m or h (e.g. 30s, 15m, 2h, 1h30m)")
+
+	ErrInvalidWebCookieSecure = errors.New("invalid WEB_COOKIE_SECURE, expected true or false")
 )
 
 type Config struct {
@@ -61,6 +66,7 @@ type Config struct {
 	LogLevel        *slog.Level
 	DB              DBConfig
 	CheckInCooldown time.Duration
+	WebCookieSecure bool
 }
 
 type DBConfig struct {
@@ -111,12 +117,34 @@ func Load() (Config, error) {
 		}
 	}
 
+	cookieSecure := DefaultWebCookieSecure
+
+	cookieSecureValue, cookieSecureIsSet := os.LookupEnv(envWebCookieSecure)
+	if cookieSecureIsSet {
+		cookieSecure, err = parseWebCookieSecure(cookieSecureValue)
+		if err != nil {
+			return Config{}, err
+		}
+	}
+
 	return Config{
 		Addr:            validatedAddr,
 		LogLevel:        &logLevel,
 		DB:              db,
 		CheckInCooldown: cooldown,
+		WebCookieSecure: cookieSecure,
 	}, nil
+}
+
+func parseWebCookieSecure(value string) (bool, error) {
+	switch value {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%w: %q", ErrInvalidWebCookieSecure, value)
+	}
 }
 
 func lookupNonEmptyEnv(key, fallback string) (string, error) {
