@@ -19,7 +19,25 @@ const (
 //go:embed templates
 var templatesFS embed.FS
 
-var pageNames = []string{"home", "login", "register", "history", "stats"}
+var pageNames = []string{"home", "login", "register", "history", "stats", "error"}
+
+type pageData struct {
+	User      *pageUser
+	CSRF      string
+	LoginNote string
+}
+
+type pageUser struct {
+	ID       string
+	Username string
+	City     string
+}
+
+type errorPageData struct {
+	Heading   string
+	Message   string
+	RetryPath string
+}
 
 type pageRenderer struct {
 	pages  map[string]*template.Template
@@ -47,25 +65,31 @@ func newPageRenderer(fsys fs.FS, assets assetManifest, logger *slog.Logger) (*pa
 	return &pageRenderer{pages: pages, logger: logger}, nil
 }
 
-func (r *pageRenderer) handler(page string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		tmpl, ok := r.pages[page]
-		if !ok {
-			r.logger.Error(msgRenderFailed, "error", fmt.Errorf("web: unknown page %q", page))
-			http.Error(w, msgInternalError, http.StatusInternalServerError)
-			return
-		}
+func (r *pageRenderer) writePage(w http.ResponseWriter, page string, data any) {
+	r.writePageStatus(w, http.StatusOK, page, data)
+}
 
-		var buf bytes.Buffer
-		if err := tmpl.ExecuteTemplate(&buf, "base", struct{}{}); err != nil {
-			r.logger.Error(msgRenderFailed, "error", err)
-			http.Error(w, msgInternalError, http.StatusInternalServerError)
-			return
-		}
+func (r *pageRenderer) writePageStatus(w http.ResponseWriter, status int, page string, data any) {
+	tmpl, ok := r.pages[page]
+	if !ok {
+		r.logger.Error(msgRenderFailed, "error", fmt.Errorf("web: unknown page %q", page))
+		http.Error(w, msgInternalError, http.StatusInternalServerError)
+		return
+	}
 
-		w.Header().Set("Content-Type", htmlContentType)
-		w.WriteHeader(http.StatusOK)
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, "base", data); err != nil {
+		r.logger.Error(msgRenderFailed, "error", err)
+		http.Error(w, msgInternalError, http.StatusInternalServerError)
+		return
+	}
 
-		_, _ = w.Write(buf.Bytes())
-	})
+	w.Header().Set("Content-Type", htmlContentType)
+	w.WriteHeader(status)
+
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (r *pageRenderer) writeErrorPage(w http.ResponseWriter, status int, data errorPageData) {
+	r.writePageStatus(w, status, "error", data)
 }
