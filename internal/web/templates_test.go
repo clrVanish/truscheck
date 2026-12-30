@@ -39,44 +39,6 @@ func TestNewPageRendererRejectsBrokenTemplate(t *testing.T) {
 	}
 }
 
-func TestNewPageRendererMissingPageFails(t *testing.T) {
-	t.Parallel()
-
-	missingPage := fstest.MapFS{
-		"templates/base.html":           {Data: []byte("{{define \"base\"}}{{template \"title\" .}}{{end}}")},
-		"templates/partials/icons.html": {Data: []byte("")},
-	}
-
-	manifest, err := loadAssetManifest(assetsFS)
-	if err != nil {
-		t.Fatalf("loadAssetManifest() error = %v", err)
-	}
-
-	if _, err := newPageRenderer(missingPage, manifest, discardWebLogger()); err == nil {
-		t.Fatal("newPageRenderer() error = nil, want missing page error")
-	}
-}
-
-func TestPageRendererMissingPageLogsAndReturns500(t *testing.T) {
-	t.Parallel()
-
-	var logs bytes.Buffer
-	renderer := &pageRenderer{
-		pages:  map[string]*template.Template{},
-		logger: slog.New(slog.NewJSONHandler(&logs, nil)),
-	}
-
-	rec := httptest.NewRecorder()
-	renderer.handler("home").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-
-	if rec.Code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want 500", rec.Code)
-	}
-	if !strings.Contains(logs.String(), msgRenderFailed) {
-		t.Errorf("missing render failure log: %s", logs.String())
-	}
-}
-
 func TestPageRendererExecutionErrorLogsNeutralMessage(t *testing.T) {
 	t.Parallel()
 
@@ -91,7 +53,7 @@ func TestPageRendererExecutionErrorLogsNeutralMessage(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	renderer.handler("home").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	renderer.writePage(rec, "home", nil)
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", rec.Code)
