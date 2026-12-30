@@ -1,2 +1,2 @@
 {{define "title"}}Вход — Truscheck{{end}}
-{{define "content"}}<h1>Вход</h1>{{end}}
+{{define "content"}}<h1>Вход</h1>{{if .LoginNote}}<p class="banner-error" role="alert">{{.LoginNote}}</p>{{end}}{{end}}
