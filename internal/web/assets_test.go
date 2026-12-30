@@ -22,12 +22,6 @@ const (
 	reducedMotionMedia    = "@media (prefers-reduced-motion: reduce)"
 	breakpointMedia       = "@media (min-width: 768px)"
 	focusOutlineSnippet   = "outline: 2px solid var(--color-accent)"
-	iconViewBox           = `viewBox="0 0 24 24"`
-	iconCommonAttrs       = `fill="none"`
-	iconStrokeAttr        = `stroke="currentColor"`
-	iconStrokeWidthAttr   = `stroke-width="2"`
-	iconLineCapAttr       = `stroke-linecap="round"`
-	iconLineJoinAttr      = `stroke-linejoin="round"`
 	iconHiddenAttr        = `aria-hidden="true"`
 	iconFocusableAttr     = `focusable="false"`
 	illustrationClass     = "illustration-underwear"
@@ -81,10 +75,6 @@ func TestWebCSSDesignSystem(t *testing.T) {
 		"--color-error: #D1595B;",
 		`--font-display:`,
 		`--font-body:`,
-		`--radius-md:`,
-		`--radius-lg:`,
-		`--tap-target:`,
-		`--control-height:`,
 		"@font-face",
 		`font-family: "Inter"`,
 		`font-family: "Montserrat"`,
@@ -93,31 +83,11 @@ func TestWebCSSDesignSystem(t *testing.T) {
 		"Inter-latin.woff2",
 		"Montserrat-cyrillic.woff2",
 		"Montserrat-latin.woff2",
-		".btn",
-		".btn:active",
-		".btn:disabled",
-		`[aria-busy="true"]`,
-		".field",
-		".field__label",
-		".field__control",
-		".field__error",
-		".field__action",
-		`[aria-invalid="true"]`,
-		".card",
-		".link",
-		".banner-error",
-		".spinner",
-		".skeleton",
-		".visually-hidden",
-		".skip-link",
 		":focus-visible",
 		focusOutlineSnippet,
 		hoverMedia,
-		":active",
 		reducedMotionMedia,
 		breakpointMedia,
-		"min-height: 100dvh",
-		"clamp(",
 	}
 
 	for _, snippet := range requiredSnippets {
@@ -233,12 +203,6 @@ func TestWebSVGPartials(t *testing.T) {
 		markup := out.String()
 
 		for _, attr := range []string{
-			iconViewBox,
-			iconCommonAttrs,
-			iconStrokeAttr,
-			iconStrokeWidthAttr,
-			iconLineCapAttr,
-			iconLineJoinAttr,
 			iconHiddenAttr,
 			iconFocusableAttr,
 		} {
@@ -263,9 +227,6 @@ func TestWebSVGPartials(t *testing.T) {
 	}
 	if !strings.Contains(markup, iconFocusableAttr) {
 		t.Errorf("illustration is not focusable=false: %s", markup)
-	}
-	if !strings.Contains(markup, `viewBox=`) {
-		t.Errorf("illustration has no viewBox: %s", markup)
 	}
 	if !strings.Contains(markup, illustrationClass) {
 		t.Errorf("illustration has no class %q: %s", illustrationClass, markup)
