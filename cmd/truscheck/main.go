@@ -61,7 +61,7 @@ func run(
 	)
 
 	apiHandler := api.NewHandler(pool, cfg.CheckInCooldown, logger)
-	handler := web.NewHandler(apiHandler, logger)
+	handler := web.NewHandler(apiHandler, cfg.WebCookieSecure, logger)
 
 	listener, err := listen("tcp", cfg.Addr)
 	if err != nil {
