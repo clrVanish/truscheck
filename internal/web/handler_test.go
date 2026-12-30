@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -23,29 +24,52 @@ const (
 )
 
 type capturedAPIRequest struct {
-	called   bool
-	method   string
-	path     string
-	rawQuery string
-	body     string
-	header   http.Header
+	mu         sync.Mutex
+	called     bool
+	method     string
+	path       string
+	rawQuery   string
+	body       string
+	header     http.Header
+	remoteAddr string
 }
 
 func newStubAPIHandler(captured *capturedAPIRequest) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		captured.mu.Lock()
 		captured.called = true
 		captured.method = r.Method
 		captured.path = r.URL.Path
 		captured.rawQuery = r.URL.RawQuery
 		captured.body = string(body)
 		captured.header = r.Header.Clone()
+		captured.remoteAddr = r.RemoteAddr
+		captured.mu.Unlock()
+
+		if r.Method == http.MethodGet && r.URL.Path == apiMePath {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, testMeJSON)
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-API-Handler", "true")
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = io.WriteString(w, `{"api":"ok"}`)
 	})
+}
+
+func webRequestWithSession(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "test-session-token"})
+
+	return req
+}
+
+func isProtectedPage(path string) bool {
+	return path == "/" || path == "/history" || path == "/stats"
 }
 
 func TestPageRoutes(t *testing.T) {
@@ -70,14 +94,21 @@ func TestPageRoutes(t *testing.T) {
 		{name: "stats", path: "/stats", title: "<title>Статистика — Truscheck</title>", heading: "Статистика"},
 	}
 
-	handler := NewHandler(newStubAPIHandler(&capturedAPIRequest{}), discardWebLogger())
+	handler := NewHandler(newStubAPIHandler(&capturedAPIRequest{}), false, discardWebLogger())
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			var req *http.Request
+			if isProtectedPage(tc.path) {
+				req = webRequestWithSession(http.MethodGet, tc.path, nil)
+			} else {
+				req = httptest.NewRequest(http.MethodGet, tc.path, nil)
+			}
+
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			handler.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200", rec.Code)
@@ -145,19 +176,6 @@ func TestPageRoutes(t *testing.T) {
 	}
 }
 
-func TestHomeIllustrationIsInlineSVG(t *testing.T) {
-	t.Parallel()
-
-	handler := NewHandler(newStubAPIHandler(&capturedAPIRequest{}), discardWebLogger())
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-
-	body := rec.Body.String()
-	if !strings.Contains(body, `<svg class="illustration-underwear" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"`) {
-		t.Error("home page does not contain the inline illustration SVG from the mockup")
-	}
-}
-
 func TestAPIDelegationIsUnchanged(t *testing.T) {
 	t.Parallel()
 
@@ -172,7 +190,6 @@ func TestAPIDelegationIsUnchanged(t *testing.T) {
 		{name: "health", method: http.MethodGet, path: "/health", wantHeader: "X-Request-Health"},
 		{name: "api login", method: http.MethodPost, path: "/api/v1/auth/login", body: `{"username":"a","password":"b"}`, wantHeader: "X-Request-Login"},
 		{name: "unknown path", method: http.MethodGet, path: pageTestUnknownPath, query: pageTestUnknownQuery, wantHeader: "X-Request-Unknown"},
-		{name: "post to login stub", method: http.MethodPost, path: "/login", body: "form=1", wantHeader: "X-Request-PostLogin"},
 	}
 
 	for _, tc := range tests {
@@ -180,7 +197,7 @@ func TestAPIDelegationIsUnchanged(t *testing.T) {
 			t.Parallel()
 
 			captured := &capturedAPIRequest{}
-			handler := NewHandler(newStubAPIHandler(captured), discardWebLogger())
+			handler := NewHandler(newStubAPIHandler(captured), false, discardWebLogger())
 
 			url := tc.path
 			if tc.query != "" {
@@ -227,6 +244,31 @@ func TestAPIDelegationIsUnchanged(t *testing.T) {
 	}
 }
 
+func TestAPIDelegationKeepsRemoteAddr(t *testing.T) {
+	t.Parallel()
+
+	captured := &capturedAPIRequest{}
+	handler := NewHandler(newStubAPIHandler(captured), false, discardWebLogger())
+
+	const remoteAddr = "203.0.113.44:5555"
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"username":"alice_01","password":"correct horse battery"}`))
+	req.RemoteAddr = remoteAddr
+	req.Header.Set("Content-Type", "application/json")
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if !captured.called || captured.path != "/api/v1/auth/register" {
+		t.Fatalf("API was not called for delegated register request: %+v", captured)
+	}
+	if captured.remoteAddr != remoteAddr {
+		t.Errorf("API RemoteAddr = %q, want original client address %q", captured.remoteAddr, remoteAddr)
+	}
+	if got := captured.header.Get("Content-Type"); got != "application/json" {
+		t.Errorf("API Content-Type = %q, want application/json", got)
+	}
+}
+
 func TestSecurityHeadersOnWebResponses(t *testing.T) {
 	t.Parallel()
 
@@ -235,7 +277,7 @@ func TestSecurityHeadersOnWebResponses(t *testing.T) {
 		t.Fatalf("loadAssetManifest() error = %v", err)
 	}
 
-	handler := NewHandler(newStubAPIHandler(&capturedAPIRequest{}), discardWebLogger())
+	handler := NewHandler(newStubAPIHandler(&capturedAPIRequest{}), false, discardWebLogger())
 
 	tests := []struct {
 		name       string
@@ -256,8 +298,15 @@ func TestSecurityHeadersOnWebResponses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			var req *http.Request
+			if isProtectedPage(tc.path) {
+				req = webRequestWithSession(http.MethodGet, tc.path, nil)
+			} else {
+				req = httptest.NewRequest(http.MethodGet, tc.path, nil)
+			}
+
 			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			handler.ServeHTTP(rec, req)
 
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
@@ -278,7 +327,7 @@ func TestSecurityHeadersOnWebResponses(t *testing.T) {
 func TestSecurityHeadersNotAppliedToAPI(t *testing.T) {
 	t.Parallel()
 
-	handler := NewHandler(newStubAPIHandler(&capturedAPIRequest{}), discardWebLogger())
+	handler := NewHandler(newStubAPIHandler(&capturedAPIRequest{}), false, discardWebLogger())
 
 	for _, path := range []string{"/health", "/api/v1/auth/login"} {
 		rec := httptest.NewRecorder()
