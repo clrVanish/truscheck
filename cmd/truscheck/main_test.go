@@ -38,6 +38,7 @@ func setConfigEnv(t *testing.T, addr, level string) {
 		"DB_USER",
 		"DB_SSLMODE",
 		"CHECKIN_COOLDOWN",
+		"WEB_COOKIE_SECURE",
 	} {
 		t.Setenv(key, "")
 		if err := os.Unsetenv(key); err != nil {
