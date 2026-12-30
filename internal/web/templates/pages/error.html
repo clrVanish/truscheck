@@ -1,0 +1,2 @@
+{{define "title"}}{{.Heading}} — Truscheck{{end}}
+{{define "content"}}<h1>{{.Heading}}</h1><p>{{.Message}}</p>{{if .RetryPath}}<a class="link" href="{{.RetryPath}}">Повторить</a>{{end}}{{end}}
