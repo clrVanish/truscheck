@@ -19,12 +19,23 @@ const (
 //go:embed templates
 var templatesFS embed.FS
 
-var pageNames = []string{"home", "login", "register", "history", "stats", "error"}
+var pageNames = []string{"home", "login", "register", "history", "stats", "error", "not-found"}
+
+var pageLayouts = map[string]string{
+	"home":      "app",
+	"login":     "auth",
+	"register":  "auth",
+	"history":   "app",
+	"stats":     "app",
+	"error":     "auth",
+	"not-found": "auth",
+}
 
 type pageData struct {
 	User      *pageUser
 	CSRF      string
 	LoginNote string
+	Nav       string
 }
 
 type pageUser struct {
@@ -53,6 +64,7 @@ func newPageRenderer(fsys fs.FS, assets assetManifest, logger *slog.Logger) (*pa
 			fsys,
 			"templates/base.html",
 			"templates/partials/icons.html",
+			"templates/layouts/"+pageLayouts[name]+".html",
 			"templates/pages/"+name+".html",
 		)
 		if err != nil {
