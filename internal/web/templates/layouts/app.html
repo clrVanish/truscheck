@@ -1,0 +1,24 @@
+{{define "layout"}}<header class="app-header">
+  <div class="app-header__inner">
+    <a class="app-header__brand" href="/">Truscheck</a>
+    <nav class="app-nav" aria-label="Основная навигация">
+      <a class="app-nav__link" href="/"{{if eq .Nav "home"}} aria-current="page"{{end}}>Отметка</a>
+      <a class="app-nav__link" href="/history"{{if eq .Nav "history"}} aria-current="page"{{end}}>История</a>
+      <a class="app-nav__link" href="/stats"{{if eq .Nav "stats"}} aria-current="page"{{end}}>Статистика</a>
+    </nav>
+    <div class="app-profile">
+      {{if .User}}<span class="app-profile__name">{{.User.Username}}</span>{{end}}
+      <form class="logout-form" method="post" action="/logout">
+        <input type="hidden" name="_csrf" value="{{.CSRF}}">
+        <button class="logout-button" type="submit" aria-label="Выйти" title="Выйти">
+          {{template "icon-logout" .}}
+        </button>
+      </form>
+    </div>
+  </div>
+</header>
+<main id="main" class="page" tabindex="-1">{{template "content" .}}</main>
+<nav class="app-mobile-nav" aria-label="Основная навигация">
+  {{if eq .Nav "home"}}<a class="app-nav__link" href="/history">История</a>
+  <a class="app-nav__link" href="/stats">Статистика</a>{{else}}<a class="app-nav__link" href="/">Назад</a>{{end}}
+</nav>{{end}}
