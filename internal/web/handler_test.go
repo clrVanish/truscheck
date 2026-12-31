@@ -17,7 +17,7 @@ const (
 	styleOpenTag         = "<style"
 	inlineStyleAttr      = "style="
 	skipLinkMarkup       = `<a class="skip-link" href="#main">Перейти к содержимому</a>`
-	mainLandmarkMarkup   = `<main id="main" class="page">`
+	mainLandmarkMarkup   = `<main id="main" class="page" tabindex="-1">`
 	pageTestUnknownPath  = "/unknown"
 	pageTestUnknownQuery = "x=1"
 	expectedCSP          = "default-src 'self'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -171,6 +171,140 @@ func TestPageRoutes(t *testing.T) {
 				if assetRec.Code != http.StatusOK {
 					t.Errorf("asset %s referenced by %s returned %d, want 200", assetPath, tc.path, assetRec.Code)
 				}
+			}
+		})
+	}
+}
+
+func TestPageNotFound(t *testing.T) {
+	t.Parallel()
+
+	captured := &capturedAPIRequest{}
+	handler := NewHandler(newStubAPIHandler(captured), false, discardWebLogger())
+
+	req := httptest.NewRequest(http.MethodGet, pageTestUnknownPath+"?"+pageTestUnknownQuery, nil)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != pageHTMLContentType {
+		t.Errorf("Content-Type = %q, want %q", got, pageHTMLContentType)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != expectedCSP {
+		t.Errorf("Content-Security-Policy = %q, want %q", got, expectedCSP)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("Referrer-Policy = %q, want same-origin", got)
+	}
+	if captured.called {
+		t.Error("API handler was called for the 404 page")
+	}
+
+	body := rec.Body.String()
+	for _, want := range []string{
+		"<!doctype html>",
+		`<html lang="ru">`,
+		viewportMeta,
+		"<title>Страница не найдена — Truscheck</title>",
+		skipLinkMarkup,
+		mainLandmarkMarkup,
+		`<div class="auth-card">`,
+		"<h1>Страница не найдена</h1>",
+		`<a class="link" href="/">На главную</a>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("404 page does not contain %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "<header") {
+		t.Errorf("404 page must not render the app header: %s", body)
+	}
+	if got := strings.Count(body, "<h1"); got != 1 {
+		t.Errorf("404 page has %d h1 elements, want 1", got)
+	}
+	if strings.Contains(body, pageTestUnknownPath) || strings.Contains(body, pageTestUnknownQuery) {
+		t.Errorf("404 page echoes the request path or query: %s", body)
+	}
+	for _, forbidden := range []string{scriptOpenTag, styleOpenTag, inlineStyleAttr} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("404 page contains forbidden inline markup %q", forbidden)
+		}
+	}
+}
+
+func TestPageFallbackKeepsAPIDelegation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		accept     string
+		wantAPI    bool
+		wantStatus int
+	}{
+		{name: "api unknown with html accept", method: http.MethodGet, path: "/api/v1/unknown", accept: "text/html", wantAPI: true, wantStatus: http.StatusAccepted},
+		{name: "health with html accept", method: http.MethodGet, path: "/health", accept: "text/html", wantAPI: true, wantStatus: http.StatusAccepted},
+		{name: "missing without accept", method: http.MethodGet, path: "/missing-page", wantAPI: true, wantStatus: http.StatusAccepted},
+		{name: "missing with json accept", method: http.MethodGet, path: "/missing-page", accept: "application/json", wantAPI: true, wantStatus: http.StatusAccepted},
+		{name: "post missing with html accept", method: http.MethodPost, path: "/missing-page", accept: "text/html", wantAPI: true, wantStatus: http.StatusAccepted},
+		{name: "head missing with html accept", method: http.MethodHead, path: "/missing-page", accept: "text/html", wantStatus: http.StatusNotFound},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			captured := &capturedAPIRequest{}
+			handler := NewHandler(newStubAPIHandler(captured), false, discardWebLogger())
+
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.accept != "" {
+				req.Header.Set("Accept", tc.accept)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+
+			if tc.wantAPI {
+				if !captured.called {
+					t.Fatal("API handler was not called")
+				}
+				if got := rec.Header().Get("Content-Type"); got != "application/json" {
+					t.Errorf("API Content-Type = %q, want application/json", got)
+				}
+				if got := rec.Header().Get("X-API-Handler"); got != "true" {
+					t.Errorf("API response header lost: %q", got)
+				}
+				if got := rec.Header().Get("Content-Security-Policy"); got != "" {
+					t.Errorf("API response has web CSP %q", got)
+				}
+				return
+			}
+
+			if captured.called {
+				t.Error("API handler was called for the HTML 404 page")
+			}
+			if got := rec.Header().Get("Content-Type"); got != pageHTMLContentType {
+				t.Errorf("Content-Type = %q, want %q", got, pageHTMLContentType)
+			}
+			if got := rec.Header().Get("Content-Security-Policy"); got != expectedCSP {
+				t.Errorf("Content-Security-Policy = %q, want %q", got, expectedCSP)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
 			}
 		})
 	}
