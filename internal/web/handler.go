@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -93,6 +94,7 @@ func (a *webApp) routes() http.Handler {
 	page := func(name string) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			data, _ := pageDataFromContext(r.Context())
+			data.Nav = name
 			a.renderer.writePage(w, name, data)
 		})
 	}
@@ -112,7 +114,40 @@ func (a *webApp) routes() http.Handler {
 	mux.Handle("POST /logout", securityHeaders(noStore(a.csrf.requireSessionCSRF(a.logoutHandler()))))
 	mux.Handle("/logout", securityHeaders(noStore(methodNotAllowed(http.MethodPost))))
 	mux.Handle("GET /assets/{version}/{path...}", securityHeaders(newStaticHandler(a.assets)))
-	mux.Handle("/", a.apiHandler)
+	mux.Handle("/", a.pageFallback())
 
 	return mux
+}
+
+// pageFallback answers unknown browser page requests with the HTML 404 page and
+// delegates everything else to the API handler unchanged.
+func (a *webApp) pageFallback() http.Handler {
+	notFound := securityHeaders(noStore(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		a.renderer.writePageStatus(w, http.StatusNotFound, "not-found", pageData{})
+	})))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHTMLPageRequest(r) {
+			notFound.ServeHTTP(w, r)
+			return
+		}
+
+		a.apiHandler.ServeHTTP(w, r)
+	})
+}
+
+func isHTMLPageRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+
+	return !isAPIPath(r.URL.Path) && acceptsHTML(r)
+}
+
+func isAPIPath(path string) bool {
+	return path == "/health" || path == "/api" || strings.HasPrefix(path, "/api/")
+}
+
+func acceptsHTML(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html")
 }
