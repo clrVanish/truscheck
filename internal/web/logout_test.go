@@ -142,13 +142,10 @@ func TestLogoutServerError(t *testing.T) {
 	}
 
 	body := rec.Body.String()
-	for _, want := range []string{msgErrorHeading, msgLogoutFailedMessage} {
+	for _, want := range []string{msgErrorHeading, msgLogoutFailedMessage, msgRetryText, `href="/"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("error page does not contain %q: %s", want, body)
 		}
-	}
-	if strings.Contains(body, msgRetryText) {
-		t.Errorf("logout 500 page must not contain retry link: %s", body)
 	}
 	if got := rec.Header().Get("Clear-Site-Data"); got != "" {
 		t.Errorf("Clear-Site-Data = %q, want empty on error", got)
