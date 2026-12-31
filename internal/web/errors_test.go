@@ -20,6 +20,8 @@ func testPageFS(homeContent string) fstest.MapFS {
 	fsys := fstest.MapFS{
 		"templates/base.html":           {Data: []byte("{{define \"base\"}}{{template \"title\" .}}|{{template \"content\" .}}{{end}}")},
 		"templates/partials/icons.html": {Data: []byte("")},
+		"templates/layouts/auth.html":   {Data: []byte("{{define \"layout\"}}{{template \"content\" .}}{{end}}")},
+		"templates/layouts/app.html":    {Data: []byte("{{define \"layout\"}}{{template \"content\" .}}{{end}}")},
 	}
 	for name, content := range pages {
 		fsys[name] = &fstest.MapFile{Data: []byte(content)}
@@ -80,10 +82,13 @@ func TestWriteErrorPage(t *testing.T) {
 			}
 
 			body := rec.Body.String()
-			for _, want := range []string{"<h1>" + tc.data.Heading + "</h1>", "<p>" + tc.data.Message + "</p>", "<title>" + tc.data.Heading + " — Truscheck</title>"} {
+			for _, want := range []string{"<h1>" + tc.data.Heading + "</h1>", "<p>" + tc.data.Message + "</p>", "<title>" + tc.data.Heading + " — Truscheck</title>", `<div class="auth-card">`, `<main id="main" class="page" tabindex="-1">`} {
 				if !strings.Contains(body, want) {
 					t.Errorf("body does not contain %q: %s", want, body)
 				}
+			}
+			if strings.Contains(body, "<header") {
+				t.Errorf("error page must not render the app header: %s", body)
 			}
 			if tc.wantLink {
 				if !strings.Contains(body, msgRetryText) || !strings.Contains(body, tc.wantRetry) {
