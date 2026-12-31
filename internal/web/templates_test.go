@@ -20,13 +20,16 @@ func TestNewPageRendererRejectsBrokenTemplate(t *testing.T) {
 	t.Parallel()
 
 	broken := fstest.MapFS{
-		"templates/base.html":           {Data: []byte("{{define \"base\"}}{{")},
-		"templates/partials/icons.html": {Data: []byte("")},
-		"templates/pages/home.html":     {Data: []byte("")},
-		"templates/pages/login.html":    {Data: []byte("")},
-		"templates/pages/register.html": {Data: []byte("")},
-		"templates/pages/history.html":  {Data: []byte("")},
-		"templates/pages/stats.html":    {Data: []byte("")},
+		"templates/base.html":            {Data: []byte("{{define \"base\"}}{{")},
+		"templates/partials/icons.html":  {Data: []byte("")},
+		"templates/layouts/auth.html":    {Data: []byte("")},
+		"templates/layouts/app.html":     {Data: []byte("")},
+		"templates/pages/home.html":      {Data: []byte("")},
+		"templates/pages/login.html":     {Data: []byte("")},
+		"templates/pages/register.html":  {Data: []byte("")},
+		"templates/pages/history.html":   {Data: []byte("")},
+		"templates/pages/stats.html":     {Data: []byte("")},
+		"templates/pages/not-found.html": {Data: []byte("")},
 	}
 
 	manifest, err := loadAssetManifest(assetsFS)
