@@ -88,6 +88,21 @@ func TestWebCSSDesignSystem(t *testing.T) {
 		hoverMedia,
 		reducedMotionMedia,
 		breakpointMedia,
+		".auth-card",
+		".app-header",
+		".app-header__inner",
+		".app-header__brand",
+		".app-nav",
+		".app-nav__link",
+		`.app-nav__link[aria-current="page"]`,
+		".app-profile",
+		".app-profile__name",
+		"text-overflow: ellipsis",
+		"justify-content: flex-end",
+		"justify-self: start",
+		".app-mobile-nav",
+		".logout-form",
+		".logout-button",
 	}
 
 	for _, snippet := range requiredSnippets {
