@@ -48,8 +48,9 @@ func (a *webApp) logoutFailed(w http.ResponseWriter, err error) {
 	a.logger.Error(msgLogoutFailed, "error", err)
 
 	a.renderer.writeErrorPage(w, http.StatusInternalServerError, errorPageData{
-		Heading: msgErrorHeading,
-		Message: msgLogoutFailedMessage,
+		Heading:   msgErrorHeading,
+		Message:   msgLogoutFailedMessage,
+		RetryPath: "/",
 	})
 }
 
